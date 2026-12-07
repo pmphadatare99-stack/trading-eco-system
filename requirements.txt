@@ -1,0 +1,4 @@
+kiteconnect
+pandas
+python-dotenv
+streamlit

@@ -1,0 +1,32 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "0. Login page (browser)",
+      "type": "shell",
+      "command": "${workspaceFolder}/.venv/Scripts/python.exe -m streamlit run dashboard/login_page.py",
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "1. Login to Zerodha (terminal)",
+      "type": "shell",
+      "command": "${workspaceFolder}/.venv/Scripts/python.exe login.py",
+      "presentation": { "reveal": "always", "focus": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "2. Sync journal",
+      "type": "shell",
+      "command": "${workspaceFolder}/.venv/Scripts/python.exe -m journal.sync",
+      "problemMatcher": []
+    },
+    {
+      "label": "3. Open dashboard",
+      "type": "shell",
+      "command": "${workspaceFolder}/.venv/Scripts/python.exe -m streamlit run dashboard/app.py",
+      "isBackground": true,
+      "problemMatcher": []
+    }
+  ]
+}
