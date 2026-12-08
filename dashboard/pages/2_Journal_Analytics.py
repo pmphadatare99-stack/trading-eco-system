@@ -16,14 +16,66 @@ ui.setup("Journal Analytics", "📈")
 
 ui.header("Analytics", "What your closed trades say about how you trade")
 
-f = st.columns([1, 1, 4])
+f = st.columns([1, 1, 2, 2])
 start = f[0].date_input("From", value=date.today().replace(month=1, day=1), max_value=date.today())
 end = f[1].date_input("To", value=date.today(), max_value=date.today())
+seg = f[2].segmented_control("Segment", ["All", "Equity", "F&O"], default="All", key="an_seg")
+sty = f[3].segmented_control("Style", ["All", "Intraday", "Swing"], default="All", key="an_sty")
+seg_key = {"Equity": "EQ", "F&O": "FNO"}.get(seg or "All", "ALL")
+sty_key = {"Intraday": "INTRADAY", "Swing": "SWING"}.get(sty or "All", "ALL")
 
-df = an.load(start, end)
-if df.empty:
+full = an.load(start, end)
+if full.empty:
     ui.empty_state("No closed trades in this range yet.<br>Log trades in the journal, then come back.")
     st.stop()
+df = an.subset(full, seg_key, sty_key)
+view = " · ".join(x for x in [seg if seg and seg != "All" else "", sty if sty and sty != "All" else ""] if x) or "All trades"
+if df.empty:
+    ui.empty_state(f"No closed <b>{view}</b> trades in this range.")
+    st.stop()
+
+# ---- 0. segment comparison (always the whole range, so the buckets can be compared)
+cmp_ = an.compare(full)
+if len(cmp_) >= 2:  # at least one bucket besides "All"
+    ui.section("Equity vs F&O, intraday vs swing", "side by side, whole date range")
+    show = cmp_.reset_index().rename(columns={"index": "Segment"})
+    # n/a when gross P&L <= 0; a text column, because the grid shows a missing number as "None"
+    show["Charges % of gross"] = show["Charges % of gross"].map(lambda v: "–" if v != v else f"{v:.1f}")
+    st.dataframe(ui.style_pnl(show, ["Net P&L", "Expectancy", "Max drawdown"], decimals={
+        "Trades": 0, "Win rate %": 0, "Profit factor": 2, "Avg win": 0, "Avg loss": 0, "Charges": 0}),
+        hide_index=True, width="stretch")
+    # graphical scorecard: one chart per metric, same bucket colours everywhere
+    ui.section("Which segment is working for you?", "net result, quality of edge and growth, whole date range")
+    vd = an.verdict(cmp_)
+    if not vd:
+        st.info("Not enough data to compare yet: the verdict needs at least two segments with 5+ closed trades each "
+                "(equity / F&O, intraday / swing).", icon="ℹ️")
+    else:
+        st.info(f"**Best edge: {vd['best']}**, about {ui.inr(vd['best_exp'], signed=True)} per trade "
+                f"({ui.inr(vd['best_net'], signed=True)} net). **Weakest: {vd['worst']}** at "
+                f"{ui.inr(vd['worst_exp'], signed=True)} per trade. Only buckets with {vd['min_trades']}+ "
+                "trades are ranked; small samples mislead.", icon="🏁")
+    sc = cmp_.drop(index="All", errors="ignore").reset_index().rename(columns={"index": "Bucket"})
+    r1 = st.columns(2, gap="medium")
+    with r1[0]:
+        ui.show(ui.bar_signed(sc[["Bucket", "Net P&L"]].rename(columns={"Bucket": "Segment"}), "Segment", "Net P&L",
+                              height=190, value_title="Net P&L").properties(
+            title=ui.alt.TitleParams("Net P&L after charges", color=ui.MUTED, fontSize=12, anchor="start",
+                                     fontWeight=500)))
+    with r1[1]:
+        ui.show(ui.bucket_bars(sc, "Expectancy", ref=0, title="Expectancy: average ₹ per trade"))
+    r2 = st.columns(3, gap="medium")
+    with r2[0]:
+        ui.show(ui.bucket_bars(sc, "Win rate %", fmt=".0f", ref=50, title="Win rate % (dashed = 50%)"))
+    with r2[1]:
+        ui.show(ui.bucket_bars(sc, "Profit factor", fmt=".2f", ref=1, title="Profit factor (dashed = 1, break-even)"))
+    with r2[2]:
+        ui.show(ui.bucket_bars(sc, "Max drawdown", title="Max drawdown (₹, closer to 0 is better)"))
+    curves = an.bucket_curves(full)
+    if curves["Bucket"].nunique() > 1:
+        st.caption("Cumulative net P&L by bucket")
+        ui.show(ui.bucket_equity_chart(curves))
+    st.caption("The sections below follow the Segment / Style filter above.")
 
 k = an.kpis(df)
 
@@ -39,7 +91,7 @@ pct_of_gross = f" ({k['net_pnl'] / gross * 100:.0f}% of gross kept)" if gross > 
 # ---- 1. hero + KPI grid --------------------------------------------------------------------------
 hero_col, kpi_col = st.columns([4, 8], gap="medium")
 with hero_col:
-    ui.hero("Net P&L after taxes & charges", ui.inr(k["net_pnl"], signed=True), "",
+    ui.hero(f"Net P&L after taxes & charges · {view}", ui.inr(k["net_pnl"], signed=True), "",
             f"{k['trades']} closed trades · {k['win_rate']:.0f}% won<br>"
             f"Gross {ui.inr(gross, signed=True)} − charges {ui.inr(costs)}")
 with kpi_col:
@@ -71,7 +123,7 @@ c[1].metric("Taxes & charges" + (f" · {costs / gross * 100:.1f}% of gross" if g
             ui.inr(-costs, signed=True) if costs else "₹0")
 c[2].metric("Net P&L", ui.inr(k["net_pnl"], signed=True))
 c[3].metric("Charges per trade", ui.inr(costs / k["trades"]))
-ch = store.charges_breakdown(start, end)
+ch = store.charges_breakdown(start, end, df["id"].tolist())
 if any(ch.values()):
     names = {"brokerage": "Brokerage", "exchange": "Exchange fees", "clearing": "Clearing", "gst": "GST",
              "stt": "STT", "sebi": "SEBI fees", "stamp": "Stamp duty"}
@@ -83,10 +135,14 @@ else:
 
 # ---- 4. what drives results ----------------------------------------------------------------------
 ui.section("What drives your results", "net P&L by …")
-tabs = st.tabs(["Setup", "Emotion", "Mistakes", "Symbol", "Weekday", "Product"])
+names = ["Setup", "Emotion", "Mistakes", "Symbol", "Weekday", "Product"]
 tables = [("setup", an.by_tag(df, "setup")), ("emotion", an.by_tag(df, "emotion")),
           ("mistake", an.by_tag(df, "mistake")), ("symbol", an.by_column(df, "symbol")),
           ("weekday", an.by_weekday(df)), ("product", an.by_column(df, "product"))]
+if (df["segment"] == "FNO").any():  # F&O-only cuts
+    names += ["Days to expiry", "Strategy"]
+    tables += [("dte", an.by_dte(df)), ("strategy", an.by_strategy(df))]
+tabs = st.tabs(names)
 for tab, (name, t) in zip(tabs, tables):
     with tab:
         if t.empty:

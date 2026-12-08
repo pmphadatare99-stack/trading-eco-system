@@ -32,58 +32,123 @@ LEG_CONFIG = {
     "Price": st.column_config.NumberColumn("Price", min_value=0.0, step=0.05, format="%.2f"),
     "Charges": st.column_config.NumberColumn("Charges ₹", min_value=0.0, step=1.0, format="%.2f"),
 }
+FNO_CONFIG = {
+    **LEG_CONFIG,
+    "Type": st.column_config.SelectboxColumn("Type", options=["CE", "PE", "FUT"], required=True,
+                                             help="CE = call, PE = put, FUT = futures"),
+    "Expiry": st.column_config.DateColumn("Expiry", required=True),
+    "Strike": st.column_config.NumberColumn("Strike", min_value=0.0, step=50.0, format="%g", help="Blank for futures"),
+    "Lot": st.column_config.NumberColumn("Lot size", min_value=1, step=1, format="%d", help="Optional, for reference"),
+    "Qty": st.column_config.NumberColumn("Qty (units)", min_value=1, step=1, format="%d",
+                                         help="Total units = lots x lot size, as Kite shows it"),
+}
+EQ_COLS = ["Date", "Action", "Qty", "Price", "Charges"]
+FNO_COLS = ["Date", "Action", "Type", "Expiry", "Strike", "Lot", "Qty", "Price", "Charges"]
+SEG_LABEL = {"EQ": "Equity", "FNO": "F&O"}
 
 
-def legs_frame(entry):
+def is_fno(entry) -> bool:
+    return bool(entry) and any(l.get("inst_type", "EQ") != "EQ" for l in entry["legs"])
+
+
+def legs_frame(entry, fno=False):
     if entry:
-        return pd.DataFrame([{"Date": date.fromisoformat(l["leg_date"]), "Action": l["action"], "Qty": l["quantity"],
-                              "Price": l["price"], "Charges": l["charges"]} for l in entry["legs"]])
-    return pd.DataFrame({"Date": [date.today()] * 2, "Action": ["BUY", "SELL"], "Qty": [None, None],
-                         "Price": [None, None], "Charges": [0.0, 0.0]})
+        rows = []
+        for l in entry["legs"]:
+            r = {"Date": date.fromisoformat(l["leg_date"]), "Action": l["action"], "Qty": l["quantity"],
+                 "Price": l["price"], "Charges": l["charges"]}
+            if fno:
+                r.update({"Type": l.get("inst_type"), "Strike": l.get("strike"), "Lot": l.get("lot_size"),
+                          "Expiry": date.fromisoformat(l["expiry"]) if l.get("expiry") else None})
+            rows.append(r)
+        return pd.DataFrame(rows)[FNO_COLS if fno else EQ_COLS]
+    base = {"Date": [date.today()] * 2, "Action": ["BUY", "SELL"], "Qty": [None, None], "Price": [None, None],
+            "Charges": [0.0, 0.0]}
+    if fno:
+        base.update({"Type": ["CE", "CE"], "Expiry": [None, None], "Strike": [None, None], "Lot": [None, None]})
+    return pd.DataFrame(base)[FNO_COLS if fno else EQ_COLS]
 
 
-def frame_to_legs(df, default_date):
+def _clean(v):
+    return None if v is None or (isinstance(v, float) and v != v) or v is pd.NaT else v
+
+
+def frame_to_legs(df, default_date, fno=False):
     legs = []
     for _, r in df.iterrows():
         if pd.isna(r["Qty"]) and pd.isna(r["Price"]):
             continue  # blank row
         d = r["Date"] if pd.notna(r["Date"]) else default_date
-        legs.append({"leg_date": d, "action": r["Action"], "quantity": r["Qty"], "price": r["Price"],
-                     "charges": 0 if pd.isna(r["Charges"]) else r["Charges"]})
+        leg = {"leg_date": d, "action": r["Action"], "quantity": r["Qty"], "price": r["Price"],
+               "charges": 0 if pd.isna(r["Charges"]) else r["Charges"]}
+        if fno:
+            leg.update({"inst_type": _clean(r["Type"]), "expiry": _clean(r["Expiry"]),
+                        "strike": _clean(r["Strike"]), "lot_size": _clean(r["Lot"])})
+        legs.append(leg)
     return legs
 
 
 def entry_form(key: str, entry=None):
-    """One form for add + edit. Returns (submitted, entry_dict, legs, tags)."""
+    """One form for add + edit. Returns (submitted, entry_dict, legs, tags, files)."""
     e = entry or {}
+    if entry:
+        fno = is_fno(entry)
+    else:
+        kind = st.radio("What did you trade?", ["Equity", "F&O (options / futures)"], horizontal=True,
+                        key=f"seg_{key}", help="F&O adds contract fields (type, expiry, strike) and lets one trade "
+                                               "hold several contracts, e.g. a spread or a strangle.")
+        fno = kind.startswith("F&O")
+    gen = st.session_state.get("form_gen", 0)
     with st.form(key):
         a = st.columns(4)
         trade_date = a[0].date_input("Trade date", max_value=date.today(),
                                      value=date.fromisoformat(e["trade_date"]) if e else date.today())
-        symbol = a[1].text_input("Symbol", value=e.get("symbol", ""), max_chars=30, placeholder="e.g. LT")
-        exchange = a[2].selectbox("Exchange", store.EXCHANGES, index=idx(store.EXCHANGES, e.get("exchange", "NSE")))
-        product = a[3].selectbox("Product", store.PRODUCTS, index=idx(store.PRODUCTS, e.get("product", "MIS")),
-                                 help="MIS = intraday, CNC = delivery, NRML = F&O carry-forward")
-        st.markdown("**Fills** - add one row per buy/sell. First row is your entry; later opposite-side rows are "
-                    "exits (partial exits and scale-ins are fine). Use ➕ at the bottom for more rows.")
-        legs_df = st.data_editor(legs_frame(entry), column_config=LEG_CONFIG, num_rows="dynamic",
-                                 hide_index=True, width="stretch",
-                                 key=f"legs_{key}_{st.session_state.get('form_gen', 0)}")
+        symbol = a[1].text_input("Underlying" if fno else "Symbol", value=e.get("symbol", ""), max_chars=30,
+                                 placeholder="e.g. NIFTY, BANKNIFTY, RELIANCE" if fno else "e.g. LT")
+        ex_opts = ["NFO", "BFO", "MCX", "CDS"] if fno else store.EXCHANGES
+        exchange = a[2].selectbox("Exchange", ex_opts, index=idx(ex_opts, e.get("exchange", ex_opts[0])))
+        pr_opts = ["MIS", "NRML"] if fno else store.PRODUCTS
+        product = a[3].selectbox("Product", pr_opts, index=idx(pr_opts, e.get("product", "MIS")),
+                                 help="MIS = intraday, NRML = carry forward" + ("" if fno else ", CNC = delivery"))
+        strategy = max_risk = None
+        if fno:
+            f = st.columns(3)
+            strat_opts = [""] + store.STRATEGIES
+            strategy = f[0].selectbox("Strategy", strat_opts, index=idx(strat_opts, e.get("strategy", "")),
+                                      format_func=lambda x: x or "- choose -")
+            max_risk = f[1].number_input("Max risk ₹ (defined-risk strategies)", min_value=0.0, step=100.0,
+                                         value=float(e.get("max_risk") or 0.0),
+                                         help="Needed for R-multiples on spreads/condors; for a bought option it is the "
+                                              "premium paid. 0 = not set.")
+            style_opts = ["Auto", "INTRADAY", "SWING"]
+            style_sel = f[2].selectbox("Intraday / swing", style_opts, index=idx(style_opts, e.get("style_override") or "Auto"),
+                                       help="Auto = intraday if opened and closed the same day, swing if held overnight.")
+        else:
+            style_opts = ["Auto", "INTRADAY", "SWING"]
+            style_sel = st.selectbox("Intraday / swing", style_opts, index=idx(style_opts, e.get("style_override") or "Auto"),
+                                     help="Auto = intraday if opened and closed the same day, swing if held overnight.")
+        st.markdown("**Fills** - add one row per buy/sell. " + (
+            "Each row is one contract; use several contracts for a spread or strangle. Sell-to-open (short) is fine."
+            if fno else "First row is your entry; later opposite-side rows are exits (partial exits and scale-ins are fine).")
+            + " Use ➕ at the bottom for more rows.")
+        legs_df = st.data_editor(legs_frame(entry, fno), column_config=FNO_CONFIG if fno else LEG_CONFIG,
+                                 num_rows="dynamic", hide_index=True, width="stretch",
+                                 key=f"legs_{key}_{gen}_{int(fno)}")
         c = st.columns(2)
-        stop_loss = c[0].number_input("Stop-loss", min_value=0.0, step=0.05, format="%.2f",
-                                      value=float(e.get("stop_loss") or 0.0), help="0 = none set")
-        target = c[1].number_input("Target", min_value=0.0, step=0.05, format="%.2f",
-                                   value=float(e.get("target") or 0.0), help="0 = none set")
+        stop_loss = c[0].number_input("Stop-loss" + (" (single contract only)" if fno else ""), min_value=0.0,
+                                      step=0.05, format="%.2f", value=float(e.get("stop_loss") or 0.0), help="0 = none set")
+        target = c[1].number_input("Target" + (" (single contract only)" if fno else ""), min_value=0.0, step=0.05,
+                                   format="%.2f", value=float(e.get("target") or 0.0), help="0 = none set")
         t = st.columns(4)
         tags = {}
-        for col, kind, label in zip(t, store.TAG_KINDS, ["Setup", "Emotion", "Mistakes", "Custom tags"]):
-            opts = store.tag_options(kind)
-            tags[kind] = col.multiselect(label, opts, default=(entry or {}).get("tags", {}).get(kind, []),
-                                         accept_new_options=True, max_selections=store.MAX_TAGS_PER_KIND,
-                                         help="Pick or type a new one - new tags are remembered.")
+        for col, kind_, label in zip(t, store.TAG_KINDS, ["Setup", "Emotion", "Mistakes", "Custom tags"]):
+            opts = store.tag_options(kind_)
+            tags[kind_] = col.multiselect(label, opts, default=(entry or {}).get("tags", {}).get(kind_, []),
+                                          accept_new_options=True, max_selections=store.MAX_TAGS_PER_KIND,
+                                          help="Pick or type a new one - new tags are remembered.")
         files = st.file_uploader("Chart screenshots (PNG / JPEG / GIF / WEBP, up to 5 MB each)",
                                  type=["png", "jpg", "jpeg", "gif", "webp"], accept_multiple_files=True,
-                                 key=f"files_{key}_{st.session_state.get('form_gen', 0)}",
+                                 key=f"files_{key}_{gen}",
                                  help="Entry/exit charts, setup screenshots. Stored locally in data/attachments/.")
         rationale = st.text_area("Why did you take this trade?", value=e.get("rationale", ""), max_chars=2000)
         lessons = st.text_area("Lessons / what to do differently", value=e.get("lessons", ""), max_chars=2000)
@@ -91,8 +156,9 @@ def entry_form(key: str, entry=None):
         submitted = st.form_submit_button("Save changes" if entry else "Add trade", type="primary")
     data = dict(trade_date=trade_date, symbol=symbol, exchange=exchange, product=product, stop_loss=stop_loss,
                 target=target, rationale=rationale, lessons=lessons, rating=rating,
-                extra=(entry or {}).get("extra", "{}"))
-    return submitted, data, frame_to_legs(legs_df, trade_date), tags, files
+                extra=(entry or {}).get("extra", "{}"), strategy=strategy or "", max_risk=max_risk or None,
+                style_override="" if style_sel == "Auto" else style_sel)
+    return submitted, data, frame_to_legs(legs_df, trade_date, fno), tags, files
 
 
 def save_files(entry_id, files):
@@ -110,9 +176,11 @@ def trade_table(rows, with_date=False):
         row = {"ID": r["id"]}
         if with_date:
             row["Date"] = r["trade_date"]
-        row.update({"Symbol": r["symbol"], "Side": r["side"], "Qty": r["open_qty"], "Entry": r["avg_entry"],
-                    "Exit": r["avg_exit"], "Net P&L": r["net_pnl"], "R": r["r_multiple"], "Status": r["status"],
-                    "Setup": r["setups"], "Emotion": r["emotions"], "Mistakes": r["mistakes"]})
+        row.update({"Symbol": r["symbol"], "Segment": SEG_LABEL.get(r["segment"], r["segment"]),
+                    "Style": r["style"].title(), "Strategy": r["strategy"] or None, "Side": r["side"],
+                    "Qty": r["open_qty"], "Entry": r["avg_entry"], "Exit": r["avg_exit"], "Net P&L": r["net_pnl"],
+                    "R": r["r_multiple"], "Status": r["status"], "Setup": r["setups"], "Emotion": r["emotions"],
+                    "Mistakes": r["mistakes"]})
         out.append(row)
     df = pd.DataFrame(out)
     st.dataframe(ui.style_pnl(df, ["Net P&L"], decimals={"Entry": 2, "Exit": 2, "R": 2}),
@@ -120,11 +188,20 @@ def trade_table(rows, with_date=False):
     return df
 
 
+def segment_filters(prefix: str):
+    """Segment + style pickers shared by the Today and All tabs. Returns (segment, style) for list_trades."""
+    c = st.columns([1, 1, 3])
+    seg = c[0].selectbox("Segment", ["All", "Equity", "F&O"], key=f"{prefix}_seg")
+    sty = c[1].selectbox("Style", ["All", "Intraday", "Swing"], key=f"{prefix}_sty")
+    return {"All": "", "Equity": "EQ", "F&O": "FNO"}[seg], {"All": "", "Intraday": "INTRADAY", "Swing": "SWING"}[sty]
+
+
 tab_today, tab_add, tab_all, tab_cn = st.tabs(["Today", "Add trade", "All trades / edit", "Contract notes (taxes)"])
 
 # ---------------- Today ----------------
 with tab_today:
-    rows = store.list_trades(date.today(), date.today())
+    seg_t, sty_t = segment_filters("today")
+    rows = store.list_trades(date.today(), date.today(), segment=seg_t, style=sty_t)
     s = store.summary(rows)
     m = st.columns(5)
     m[0].metric("Trades today", s["trades"])
@@ -134,7 +211,7 @@ with tab_today:
     m[4].metric("Still open", s["open"])
 
     if st.button("⬇ Import today's trades from Kite",
-                 help="Reads your executed trades (read-only) and creates one trade per symbol with every fill. "
+                 help="Reads your executed trades (read-only) and creates one trade per contract with every fill. "
                       "Then add stop-loss, tags and notes. Re-running only adds new fills."):
         try:
             from core.kite_client import get_kite
@@ -175,7 +252,8 @@ with tab_all:
     start = f[0].date_input("From", value=date.today().replace(day=1), max_value=date.today(), key="f_from")
     end = f[1].date_input("To", value=date.today(), max_value=date.today(), key="f_to")
     sym = f[2].text_input("Symbol filter", max_chars=30)
-    rows = store.list_trades(start, end, sym)
+    seg_a, sty_a = segment_filters("all")
+    rows = store.list_trades(start, end, sym, segment=seg_a, style=sty_a)
     s = store.summary(rows)
     m = st.columns(4)
     m[0].metric("Trades", s["trades"])
@@ -192,9 +270,26 @@ with tab_all:
             safe[c] = safe[c].map(lambda v: "'" + v if isinstance(v, str) and v[:1] in "=+-@" else v)
         st.download_button("Download CSV", safe.to_csv(index=False).encode(), file_name="journal.csv", mime="text/csv")
 
+        fno_rows = [r for r in rows if r["segment"] == "FNO"]
+        if len(fno_rows) > 1:
+            with st.expander("Combine F&O trades into one strategy (spread, strangle, condor...)"):
+                st.caption("Kite imports every contract as its own trade. Pick the legs of one strategy (same underlying) "
+                           "and merge them: P&L, charges, tags and screenshots move into a single trade.")
+                pick = st.multiselect("Trades to combine", [r["id"] for r in fno_rows],
+                                      format_func=lambda i: next(f"#{r['id']}  {r['trade_date']}  {r['symbol']}  "
+                                                                 f"{r['expiry'] or ''}" for r in fno_rows if r["id"] == i))
+                strat = st.selectbox("Strategy", [""] + store.STRATEGIES, format_func=lambda x: x or "- choose -", key="merge_strat")
+                if st.button("Combine", disabled=len(pick) < 2):
+                    try:
+                        store.merge_entries(pick, strat)
+                        st.toast("Combined.")
+                        st.rerun()
+                    except ValueError as ex:
+                        st.error(str(ex))
+
         st.divider()
         ui.section("Edit or delete")
-        labels = {r["id"]: f"#{r['id']}  {r['trade_date']}  {r['symbol']}  {r['side']}" for r in rows}
+        labels = {r["id"]: f"#{r['id']}  {r['trade_date']}  {r['symbol']}  {SEG_LABEL.get(r['segment'], '')} {r['style'].title()}" for r in rows}
         chosen = st.selectbox("Select a trade", list(labels), format_func=labels.get)
         entry = store.get_entry(chosen)
         if entry:
@@ -232,6 +327,8 @@ with tab_all:
 with tab_cn:
     st.write("Upload Zerodha **contract note PDFs** (from your email or Console) to add the exact brokerage, STT, "
              "GST, exchange/SEBI fees and stamp duty to the matching journal trades, so net P&L and analytics are real.")
+    st.warning("Equity contract notes only for now. F&O contract notes list charges differently and are not matched "
+               "yet - for F&O trades, enter the charges on each fill (Charges column).")
     st.caption("Import your Kite trades first (Today tab) so there is a trade to attach charges to. ETFs are skipped. "
                "Charges typed by hand on those trades are replaced by the contract note figures. "
                "Re-uploading the same note is safe.")

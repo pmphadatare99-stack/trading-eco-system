@@ -10,6 +10,10 @@ import pandas as pd
 from journal import store
 
 TAG_COLUMNS = {"setup": "setups", "emotion": "emotions", "mistake": "mistakes", "custom": "custom_tags"}
+SEGMENT_LABELS = {"EQ": "Equity", "FNO": "F&O"}
+STYLE_LABELS = {"INTRADAY": "Intraday", "SWING": "Swing"}
+BUCKETS = ["Equity · Intraday", "Equity · Swing", "F&O · Intraday", "F&O · Swing"]
+DTE_BUCKETS = ["Expiry day", "1-2 days", "3-7 days", "8+ days"]
 
 
 def load(start: date | None = None, end: date | None = None, closed_only: bool = True) -> pd.DataFrame:
@@ -23,9 +27,49 @@ def load(start: date | None = None, end: date | None = None, closed_only: bool =
     df["trade_date"] = pd.to_datetime(df["trade_date"])
     df["close_date"] = pd.to_datetime(df["last_leg"])
     df["weekday"] = df["trade_date"].dt.day_name()
+    df["segment_label"] = df["segment"].map(SEGMENT_LABELS)
+    df["style_label"] = df["style"].map(STYLE_LABELS)
+    df["bucket"] = df["segment_label"] + " · " + df["style_label"]
+    df["dte_bucket"] = df["dte"].map(_dte_bucket)
     if closed_only:
         df = df[(df["status"] == "CLOSED") & df["net_pnl"].notna()]
     return df.sort_values(["close_date", "id"]).reset_index(drop=True)
+
+
+def _dte_bucket(d):
+    if d is None or d != d:
+        return None
+    return DTE_BUCKETS[0] if d <= 0 else DTE_BUCKETS[1] if d <= 2 else DTE_BUCKETS[2] if d <= 7 else DTE_BUCKETS[3]
+
+
+def subset(df: pd.DataFrame, segment: str = "ALL", style: str = "ALL") -> pd.DataFrame:
+    """Rows of one segment (EQ / FNO) and/or style (INTRADAY / SWING); 'ALL' keeps everything."""
+    if df.empty:
+        return df
+    if segment in SEGMENT_LABELS:
+        df = df[df["segment"] == segment]
+    if style in STYLE_LABELS:
+        df = df[df["style"] == style]
+    return df.reset_index(drop=True)
+
+
+def compare(df: pd.DataFrame) -> pd.DataFrame:
+    """One row per segment x style bucket (plus All) with the headline stats side by side."""
+    if df.empty:
+        return pd.DataFrame()
+    rows = {}
+    for name in BUCKETS + ["All"]:
+        part = df if name == "All" else df[df["bucket"] == name]
+        if part.empty:
+            continue
+        k = kpis(part)
+        rows[name] = {"Trades": k["trades"], "Net P&L": k["net_pnl"], "Win rate %": k["win_rate"],
+                      "Profit factor": k["profit_factor"], "Expectancy": k["expectancy"],
+                      "Avg win": k["avg_win"], "Avg loss": k["avg_loss"], "Max drawdown": k["max_drawdown"],
+                      "Charges": float(part["charges"].sum()),
+                      "Charges % of gross": (part["charges"].sum() / part["gross_pnl"].sum() * 100
+                                             if part["gross_pnl"].sum() > 0 else None)}
+    return pd.DataFrame(rows).T.apply(pd.to_numeric, errors="coerce")
 
 
 def kpis(df: pd.DataFrame) -> dict:
@@ -66,6 +110,32 @@ def _streak(flags: pd.Series) -> int:
     return best
 
 
+def bucket_curves(df: pd.DataFrame) -> pd.DataFrame:
+    """Cumulative net P&L per bucket by close date: columns Date, Bucket, Equity (long format for charting)."""
+    if df.empty:
+        return pd.DataFrame(columns=["Date", "Bucket", "Equity"])
+    parts = []
+    for name in BUCKETS:
+        p = df[df["bucket"] == name].sort_values("close_date")
+        if p.empty:
+            continue
+        daily = p.groupby("close_date")["net_pnl"].sum().cumsum()
+        parts.append(pd.DataFrame({"Date": daily.index, "Bucket": name, "Equity": daily.values}))
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["Date", "Bucket", "Equity"])
+
+
+def verdict(cmp_: pd.DataFrame, min_trades: int = 5) -> dict | None:
+    """Best / worst bucket by expectancy (₹ per trade), among buckets with enough trades to mean something."""
+    b = cmp_.loc[[i for i in cmp_.index if i != "All"]] if not cmp_.empty else cmp_
+    b = b[b["Trades"] >= min_trades] if not b.empty else b
+    if len(b) < 2:
+        return None
+    best, worst = b["Expectancy"].idxmax(), b["Expectancy"].idxmin()
+    return {"best": best, "worst": worst, "best_exp": float(b.loc[best, "Expectancy"]),
+            "worst_exp": float(b.loc[worst, "Expectancy"]), "best_net": float(b.loc[best, "Net P&L"]),
+            "min_trades": min_trades}
+
+
 def equity_curve(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return df
@@ -98,6 +168,18 @@ def by_tag(df: pd.DataFrame, kind: str) -> pd.DataFrame:
         return pd.DataFrame()
     t = df.dropna(subset=[col]).assign(tag=lambda d: d[col].str.split(", ")).explode("tag")
     return _group(t, "tag")
+
+
+def by_dte(df: pd.DataFrame) -> pd.DataFrame:
+    """F&O only: P&L by days-to-expiry at entry (expiry-day trading behaves very differently)."""
+    d = df[df["dte_bucket"].notna()] if not df.empty and "dte_bucket" in df else df
+    out = by_column(d, "dte_bucket") if not d.empty else pd.DataFrame()
+    return out.reindex([b for b in DTE_BUCKETS if b in out.index]) if not out.empty else out
+
+
+def by_strategy(df: pd.DataFrame) -> pd.DataFrame:
+    d = df[df["strategy"].fillna("") != ""] if not df.empty and "strategy" in df else df
+    return by_column(d, "strategy") if not d.empty else pd.DataFrame()
 
 
 def by_weekday(df: pd.DataFrame) -> pd.DataFrame:
