@@ -8,6 +8,7 @@ Design rules (see the data-viz method this follows)
   * Thin marks, rounded bar ends on the baseline, hairline solid grid, tooltips on every mark.
   * Static CSS/HTML only: user-entered text is never placed into HTML.
 """
+import html as _html
 from pathlib import Path
 
 import altair as alt
@@ -75,6 +76,16 @@ hr {{ border-color: {LINE}; }}
 [data-testid="stSidebarNav"] a[aria-current="page"] {{ background: {RAISED}; border-left: 3px solid {ACCENT}; }}
 [data-testid="stSidebarHeader"] img {{ max-height: 2.4rem; }}
 a, a:visited {{ color: {ACCENT}; }}
+
+/* coach cards: label text + icon carry the meaning, colour is only the accent */
+.bl-note {{ background: {CARD}; border: 1px solid {LINE}; border-left: 4px solid {MUTED}; border-radius: 12px;
+           padding: 12px 16px; margin: 0 0 10px 0; }}
+.bl-note.risk {{ border-left-color: {LOSS}; }} .bl-note.strength {{ border-left-color: {GAIN}; }}
+.bl-note.watch {{ border-left-color: {ACCENT}; }}
+.bl-note .tag {{ font-size: .68rem; letter-spacing: .09em; text-transform: uppercase; color: {MUTED}; }}
+.bl-note .ttl {{ font-weight: 650; margin: 2px 0 4px 0; color: {TEXT}; }}
+.bl-note .txt {{ color: {MUTED}; font-size: .9rem; }}
+.bl-note .act {{ color: {TEXT}; font-size: .88rem; margin-top: 6px; }}
 </style>
 """
 
@@ -291,6 +302,69 @@ def bucket_bars(df: pd.DataFrame, value: str, height: int = 190, fmt: str = ",.0
             color=MUTED, strokeDash=[4, 3], strokeWidth=1).encode(x="r:Q")
     return _finish(layers.properties(title=alt.TitleParams(title or value, color=MUTED, fontSize=12,
                                                            anchor="start", fontWeight=500)), height)
+
+
+def coach_card(level: str, title: str, body: str, action: str = "") -> None:
+    """Insight card. Text can contain user-entered tag names, so everything is HTML-escaped."""
+    lab = {"risk": "▼ Risk", "watch": "● Watch", "strength": "▲ Strength"}.get(level, "Note")
+    e = _html.escape
+    act = f'<div class="act"><b>Try:</b> {e(action)}</div>' if action else ""
+    st.html(f'<div class="bl-note {e(level) if level in ("risk", "watch", "strength") else ""}"><div class="tag">{lab}</div>'
+            f'<div class="ttl">{e(title)}</div><div class="txt">{e(body)}</div>{act}</div>')
+
+
+def _titled(chart, title: str):
+    return chart.properties(title=alt.TitleParams(title, color=MUTED, fontSize=12, anchor="start", fontWeight=500))
+
+
+def signed_bars(df: pd.DataFrame, label: str, value: str, title: str, height: int = 200, horizontal: bool = True):
+    return _titled(bar_signed(df[[label, value]], label, value, height=height, horizontal=horizontal,
+                              value_title=value), title)
+
+
+def emotion_bubbles(t: pd.DataFrame, title: str, height: int = 300):
+    """x = win rate, y = average P&L per trade, bubble size = number of trades. `t` index = label."""
+    d = t.reset_index().rename(columns={t.index.name or "index": "Label"})
+    d["Text"] = d["Avg P&L"].map(lambda v: inr(v, signed=True))
+    d["_dir"] = d["Avg P&L"].map(lambda v: "Gain" if v > 0 else "Loss")
+    col = alt.Color("_dir:N", legend=None, scale=alt.Scale(domain=["Gain", "Loss"], range=[GAIN, LOSS]))
+    base = alt.Chart(d).encode(
+        x=alt.X("Win rate %:Q", axis=_axis("Win rate %", ".0f", 5), scale=alt.Scale(domain=[0, 100])),
+        y=alt.Y("Avg P&L:Q", axis=_axis("Average ₹ per trade", ",.0f", 5), scale=alt.Scale(nice=True, padding=20)))
+    pts = base.mark_circle(opacity=0.8, stroke=CARD, strokeWidth=2).encode(
+        size=alt.Size("Trades:Q", scale=alt.Scale(range=[150, 1300]), legend=None), color=col,
+        tooltip=[alt.Tooltip("Label:N", title=""), alt.Tooltip("Trades:Q"), alt.Tooltip("Win rate %:Q", format=".0f"),
+                 alt.Tooltip("Text:N", title="Avg per trade")])
+    txt = base.mark_text(dy=-16, color=TEXT, fontSize=11).encode(text="Label:N")
+    zero = alt.Chart(pd.DataFrame({"z": [0]})).mark_rule(color=MUTED, strokeWidth=1).encode(y="z:Q")
+    fifty = alt.Chart(pd.DataFrame({"x": [50]})).mark_rule(color=LINE, strokeDash=[4, 3]).encode(x="x:Q")
+    return _titled(_finish(fifty + zero + pts + txt, height), title)
+
+
+def pnl_histogram(d: pd.DataFrame, title: str, height: int = 260):
+    """Distribution of per-trade net P&L, stacked by gain / loss so the tail is visible."""
+    ch = alt.Chart(d).mark_bar(cornerRadius=2).encode(
+        x=alt.X("net_pnl:Q", bin=alt.Bin(maxbins=24), axis=_axis("Net P&L per trade (₹)", ",.0f", 8, grid=False)),
+        y=alt.Y("count():Q", axis=_axis("Trades", "d", 4)),
+        color=alt.Color("Result:N", legend=None, scale=alt.Scale(domain=["Gain", "Loss"], range=[GAIN, LOSS])),
+        tooltip=[alt.Tooltip("count():Q", title="Trades"), alt.Tooltip("Result:N")])
+    zero = alt.Chart(pd.DataFrame({"z": [0]})).mark_rule(color=MUTED, strokeWidth=1).encode(x="z:Q")
+    return _titled(_finish(ch + zero, height), title)
+
+
+def pnl_calendar(d: pd.DataFrame, title: str, height: int = 230):
+    """Week x weekday heatmap of daily net P&L: green gain, red loss, neutral midpoint at zero."""
+    m = float(max(abs(d["Day P&L"].min()), abs(d["Day P&L"].max())) or 1)
+    d = d.assign(Text=d["Day P&L"].map(lambda v: inr(v, signed=True)), Day=d["Date"].dt.strftime("%d %b"))
+    days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
+    ch = alt.Chart(d[d["Weekday"].isin(days)]).mark_rect(cornerRadius=3, stroke=BG, strokeWidth=2).encode(
+        x=alt.X("Week:T", timeUnit="yearweek", axis=alt.Axis(title=None, format="%d %b", labelColor=MUTED, grid=False,
+                                                             domain=False, ticks=False, labelAngle=0)),
+        y=alt.Y("Weekday:O", sort=days, axis=alt.Axis(title=None, labelColor=MUTED, domain=False, ticks=False,
+                                                       labelExpr="slice(datum.label,0,3)")),
+        color=alt.Color("Day P&L:Q", legend=None, scale=alt.Scale(domain=[-m, 0, m], range=[LOSS, "#3A3659", GAIN], interpolate="rgb")),
+        tooltip=[alt.Tooltip("Day:N", title="Date"), alt.Tooltip("Trades:Q"), alt.Tooltip("Text:N", title="Day P&L")])
+    return _titled(_finish(ch, height), title)
 
 
 def empty_state(message: str) -> None:

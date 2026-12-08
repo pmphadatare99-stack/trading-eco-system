@@ -133,8 +133,95 @@ if any(ch.values()):
 else:
     st.caption("No contract-note charges imported yet - upload them in the journal's *Contract notes* tab.")
 
-# ---- 4. what drives results ----------------------------------------------------------------------
-ui.section("What drives your results", "net P&L by …")
+# ---- 4. trading psychology: what your habits do to your results -----------------------------------
+ui.section("Trading psychology", "what your habits are doing to your results")
+if len(df) < 8:
+    st.info(f"Behaviour patterns need more data: {len(df)} closed trade(s) so far, about 20+ give a reliable read. "
+            "Tag emotions, setups and mistakes on every trade so these charts have something to work with.", icon="🧠")
+notes = an.coach_notes(df, k)
+if notes:
+    cols = st.columns(2, gap="medium")
+    for i, n_ in enumerate(notes[:8]):
+        with cols[i % 2]:
+            ui.coach_card(n_["level"], n_["title"], n_["body"], n_["action"])
+    st.caption("Each finding needs 3+ trades on both sides of the comparison. Patterns, not predictions. Not advice.")
+
+sc_ = an.behaviour_scorecard(df, k)
+b_ = st.columns(5)
+b_[0].metric("Stop-loss used", f"{sc_['stop_loss_pct']:.0f}%", help="Share of trades with a stop-loss logged.")
+b_[1].metric("Mistake-free trades", "–" if sc_["mistake_free_pct"] is None else f"{sc_['mistake_free_pct']:.0f}%",
+             help="Share of trades with no mistake tag. Only meaningful if you tag mistakes honestly.")
+b_[2].metric("Avg execution rating", "–" if sc_["avg_rating"] is None else f"{sc_['avg_rating']:.1f} / 5")
+b_[3].metric("Most trades in a day", "–" if sc_["max_trades_day"] is None else sc_["max_trades_day"])
+b_[4].metric("Longest losing streak", sc_["loss_streak"])
+
+emo = an.by_tag(df, "emotion")
+mis = an.by_tag(df, "mistake")
+r1 = st.columns(2, gap="medium")
+with r1[0]:
+    if len(emo) >= 2:
+        ui.show(ui.emotion_bubbles(emo, "Emotion map: win rate vs average ₹ per trade (bubble = trade count)"))
+    else:
+        ui.empty_state("Tag at least two different emotions to see your emotion map.")
+with r1[1]:
+    if not mis.empty:
+        m_ = mis.reset_index().rename(columns={mis.index.name or "index": "Mistake"})
+        ui.show(ui.signed_bars(m_, "Mistake", "Net P&L", "What each mistake has cost (net P&L of trades carrying it)",
+                               height=max(200, 60 + 36 * len(m_))))
+    else:
+        ui.empty_state("No mistakes tagged yet. Tag them honestly: this is where the money leaks.")
+
+r2 = st.columns(3, gap="medium")
+sq = an.sequence_effect(df)
+ot = an.overtrading(df)
+sl = an.stop_loss_effect(df)
+with r2[0]:
+    if not sq.empty:
+        ui.show(ui.signed_bars(sq.rename_axis("When").reset_index(), "When", "Avg P&L",
+                               "Average P&L: after a win vs after a loss (tilt)", height=200))
+    else:
+        ui.empty_state("Needs a few more trades in sequence.")
+with r2[1]:
+    if not ot.empty:
+        ui.show(ui.signed_bars(ot.rename_axis("Per day").reset_index(), "Per day", "Avg day P&L",
+                               "Average day P&L by trades taken that day", height=200))
+    else:
+        ui.empty_state("Needs days with different trade counts.")
+with r2[2]:
+    if not sl.empty:
+        ui.show(ui.signed_bars(sl.rename_axis("Risk control").reset_index(), "Risk control", "Avg P&L",
+                               "Average P&L: with vs without a stop-loss", height=200))
+    else:
+        ui.empty_state("Needs trades both with and without a stop-loss.")
+
+r3 = st.columns(3, gap="medium")
+rt, hs = an.rating_effect(df), an.holding_split(df)
+with r3[0]:
+    if not rt.empty:
+        ui.show(ui.signed_bars(rt.rename_axis("Rating").reset_index(), "Rating", "Avg P&L",
+                               "Average P&L by your execution rating", height=220))
+    else:
+        ui.empty_state("Vary your execution rating (1-5) to see if discipline pays.")
+with r3[1]:
+    if not hs.empty:
+        ui.show(ui._titled(ui.bar_plain(hs.rename_axis("Trades").reset_index(), "Trades", "Avg holding (days)",
+                                        height=220, value_title="days", fmt=".1f"),
+                           "Average holding days: winners vs losers (losers longer = disposition effect)"))
+    else:
+        ui.empty_state("Needs winners and losers held for different lengths of time.")
+with r3[2]:
+    dist = an.pnl_distribution(df)
+    if not dist.empty:
+        ui.show(ui.pnl_histogram(dist, "How your trade results are distributed"))
+    else:
+        ui.empty_state("Needs 8+ closed trades.")
+
+cal = an.calendar_frame(df)
+if not cal.empty:
+    ui.show(ui.pnl_calendar(cal, "Daily P&L calendar (each box is a trading day)"))
+
+# ---- 5. slice and dice ---------------------------------------------------------------------------
+ui.section("Slice and dice", "net P&L by …")
 names = ["Setup", "Emotion", "Mistakes", "Symbol", "Weekday", "Product"]
 tables = [("setup", an.by_tag(df, "setup")), ("emotion", an.by_tag(df, "emotion")),
           ("mistake", an.by_tag(df, "mistake")), ("symbol", an.by_column(df, "symbol")),
