@@ -2,6 +2,8 @@
 import getpass
 import json
 import os
+import re
+import tempfile
 from datetime import date
 from pathlib import Path
 
@@ -11,6 +13,58 @@ from kiteconnect import KiteConnect
 ROOT = Path(__file__).resolve().parent.parent
 TOKEN_FILE = ROOT / "access_token.json"
 load_dotenv(ROOT / ".env")
+
+# ---------- validation & secure file helpers ----------
+USER_ID_RE = re.compile(r"^[A-Z0-9]{5,8}$")        # Zerodha client id, e.g. AB1234
+API_KEY_RE = re.compile(r"^[A-Za-z0-9]{16}$")      # Kite Connect api_key: 16 alphanumerics
+API_SECRET_RE = re.compile(r"^[A-Za-z0-9]{32}$")   # Kite Connect api_secret: 32 alphanumerics
+REQUEST_TOKEN_RE = re.compile(r"^[A-Za-z0-9]{16,64}$")
+
+
+def validate_user_id(v: str) -> str:
+    v = (v or "").strip().upper()
+    if not USER_ID_RE.fullmatch(v):
+        raise ValueError("User ID must be 5-8 letters/digits (e.g. AB1234).")
+    return v
+
+
+def validate_api_key(v: str) -> str:
+    v = (v or "").strip()
+    if not API_KEY_RE.fullmatch(v):
+        raise ValueError("API key must be exactly 16 letters/digits.")
+    return v
+
+
+def validate_api_secret(v: str) -> str:
+    v = (v or "").strip()
+    if not API_SECRET_RE.fullmatch(v):
+        raise ValueError("API secret must be exactly 32 letters/digits.")
+    return v
+
+
+def validate_request_token(v: str) -> str:
+    v = (v or "").strip()
+    if not REQUEST_TOKEN_RE.fullmatch(v):
+        raise ValueError("That doesn't look like a valid request_token.")
+    return v
+
+
+def mask(v: str, keep: int = 4) -> str:
+    """Show only the last few characters of a secret-ish value."""
+    return "*" * max(len(v) - keep, 0) + v[-keep:] if v else ""
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Atomic write (temp file + rename) with owner-only permissions where the OS supports it."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def _keys():
@@ -23,14 +77,11 @@ def _keys():
     secret = getpass.getpass("Enter your Kite API secret (hidden as you type): ").strip()
     if not key or not secret:
         raise SystemExit("API key and secret are required.")
-    if len(secret) != 32:
-        raise SystemExit(f"The API secret should be 32 characters but you entered {len(secret)}. "
-                         "Likely a wrong value or a double paste. Nothing was saved - run login.py again.")
-    if len(key) != 16:
-        raise SystemExit(f"The API key should be 16 characters but you entered {len(key)}. "
-                         "Nothing was saved - run login.py again.")
-    lines = [f"KITE_API_KEY={key}", f"KITE_API_SECRET={secret}"]
-    (ROOT / ".env").write_text("\n".join(lines) + "\n")
+    try:
+        key, secret = validate_api_key(key), validate_api_secret(secret)
+    except ValueError as e:
+        raise SystemExit(f"{e} Nothing was saved - run login.py again.")
+    _write_private(ROOT / ".env", f"KITE_API_KEY={key}\nKITE_API_SECRET={secret}\n")
     os.environ["KITE_API_KEY"], os.environ["KITE_API_SECRET"] = key, secret
     print("Saved to .env")
     return key, secret
@@ -58,7 +109,7 @@ def login_interactive():
     print("   Copy the 'request_token=XXXX' value from the address bar.\n")
     request_token = input("Paste request_token here: ").strip()
     data = kite.generate_session(request_token, api_secret=secret)
-    TOKEN_FILE.write_text(json.dumps(
+    _write_private(TOKEN_FILE, json.dumps(
         {"date": str(date.today()), "access_token": data["access_token"]}))
     print(f"\nLogged in as {data.get('user_name')}. Token saved for today.")
 
@@ -72,20 +123,20 @@ def load_credentials():
 
 
 def save_credentials(api_key: str, api_secret: str, user_id: str):
-    """Validate and save to the local .env (git-ignored)."""
-    if len(api_key) != 16:
-        raise ValueError(f"API key should be 16 characters (got {len(api_key)}).")
-    if len(api_secret) != 32:
-        raise ValueError(f"API secret should be 32 characters (got {len(api_secret)}).")
+    """Validate and save to the local .env (git-ignored, owner-only, written atomically)."""
+    api_key = validate_api_key(api_key)
+    api_secret = validate_api_secret(api_secret)
+    user_id = validate_user_id(user_id)
     lines = [f"KITE_API_KEY={api_key}", f"KITE_API_SECRET={api_secret}", f"KITE_USER_ID={user_id}"]
-    (ROOT / ".env").write_text("\n".join(lines) + "\n")
+    _write_private(ROOT / ".env", "\n".join(lines) + "\n")
 
 
 def complete_login(request_token: str) -> dict:
     """Exchange the one-time request_token for today's access token and save it."""
+    request_token = validate_request_token(request_token)
     key, secret, _ = load_credentials()
     session = KiteConnect(api_key=key).generate_session(request_token, api_secret=secret)
-    TOKEN_FILE.write_text(json.dumps(
+    _write_private(TOKEN_FILE, json.dumps(
         {"date": str(date.today()), "access_token": session["access_token"]}))
     return session
 
@@ -103,4 +154,10 @@ def current_profile():
 
 
 def logout():
+    TOKEN_FILE.unlink(missing_ok=True)
+
+
+def clear_credentials():
+    """Forget saved API credentials and today's token."""
+    (ROOT / ".env").unlink(missing_ok=True)
     TOKEN_FILE.unlink(missing_ok=True)

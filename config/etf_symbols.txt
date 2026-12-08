@@ -1,0 +1,6 @@
+# ETF symbols to keep out of the trade journal, one per line (# starts a comment).
+# Anything ending in BEES or containing "ETF" (NIFTYBEES, GOLDBEES, ...) is already excluded automatically.
+MON100
+MAFANG
+MAHKTECH
+N100
