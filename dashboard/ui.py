@@ -161,7 +161,7 @@ def style_pnl(df: pd.DataFrame, cols: list[str], money: list[str] | None = None,
         fmt[c] = lambda v: "–" if v is None or v != v else f"{v:,.0f}"
     for c, d in (decimals or {}).items():
         fmt[c] = (lambda dd: (lambda v: "–" if v is None or v != v else f"{v:,.{dd}f}"))(d)
-    return df.style.map(colour, subset=cols).format(fmt)
+    return df.style.map(colour, subset=cols).format(fmt, na_rep="–")
 
 
 # ---------------------------------------------------------------- charts (Altair, validated colours)
@@ -246,6 +246,51 @@ def drawdown_chart(ec: pd.DataFrame, height: int = 180) -> alt.Chart:
         y=alt.Y("Drawdown:Q", axis=_axis(fmt=",.0f", count=4), title=None),
         tooltip=[alt.Tooltip("Date:T", format="%d %b %Y"), alt.Tooltip("Text:N", title="Drawdown")])
     return _finish(c, height)
+
+
+# Fixed categorical order for the four journal buckets (validated on the dark surface).
+BUCKET_COLOURS = {"Equity · Intraday": "#338CED", "Equity · Swing": "#D18F00",
+                  "F&O · Intraday": "#9B6BF2", "F&O · Swing": "#1FA9BD"}
+
+
+def _bucket_scale(names: list[str]) -> alt.Scale:
+    order = [b for b in BUCKET_COLOURS if b in names]  # colour follows the bucket, never its rank
+    return alt.Scale(domain=order, range=[BUCKET_COLOURS[b] for b in order])
+
+
+def bucket_equity_chart(curves: pd.DataFrame, height: int = 320) -> alt.Chart:
+    """Cumulative net P&L per bucket. `curves`: columns Date, Bucket, Equity."""
+    d = curves.copy()
+    d["Text"] = d["Equity"].map(lambda v: inr(v, signed=True))
+    sc = _bucket_scale(d["Bucket"].unique().tolist())
+    line = alt.Chart(d).mark_line(strokeWidth=2, interpolate="step-after").encode(
+        x=alt.X("Date:T", axis=_axis(fmt="%d %b", count=8, grid=False), title=None),
+        y=alt.Y("Equity:Q", axis=_axis(fmt=",.0f", count=6), title=None, scale=alt.Scale(nice=True, padding=12)),
+        color=alt.Color("Bucket:N", scale=sc, legend=alt.Legend(orient="top", title=None, labelColor=TEXT,
+                                                                symbolType="stroke", symbolStrokeWidth=3)),
+        tooltip=[alt.Tooltip("Date:T", format="%d %b %Y"), alt.Tooltip("Bucket:N", title="Bucket"),
+                 alt.Tooltip("Text:N", title="Cumulative P&L")])
+    zero = alt.Chart(pd.DataFrame({"z": [0]})).mark_rule(color=MUTED, strokeWidth=1).encode(y="z:Q")
+    return _finish(line + zero, height)
+
+
+def bucket_bars(df: pd.DataFrame, value: str, height: int = 190, fmt: str = ",.0f", ref: float | None = None,
+                title: str | None = None) -> alt.Chart:
+    """One bar per bucket for a single metric (one chart per metric: never mixed scales). `df`: Bucket, <value>."""
+    d = df[["Bucket", value]].dropna().copy()
+    sc = _bucket_scale(d["Bucket"].tolist())
+    order = [b for b in BUCKET_COLOURS if b in set(d["Bucket"])]
+    bars = alt.Chart(d).mark_bar(cornerRadius=4, size=16).encode(
+        y=alt.Y("Bucket:N", sort=order, axis=_axis(), title=None),
+        x=alt.X(f"{value}:Q", axis=_axis(fmt=fmt, count=4), title=None),
+        color=alt.Color("Bucket:N", scale=sc, legend=None),
+        tooltip=[alt.Tooltip("Bucket:N", title=""), alt.Tooltip(f"{value}:Q", title=value, format=fmt)])
+    layers = bars
+    if ref is not None:  # e.g. 50% win rate, profit factor 1
+        layers = bars + alt.Chart(pd.DataFrame({"r": [ref]})).mark_rule(
+            color=MUTED, strokeDash=[4, 3], strokeWidth=1).encode(x="r:Q")
+    return _finish(layers.properties(title=alt.TitleParams(title or value, color=MUTED, fontSize=12,
+                                                           anchor="start", fontWeight=500)), height)
 
 
 def empty_state(message: str) -> None:

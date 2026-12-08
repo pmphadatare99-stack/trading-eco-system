@@ -11,6 +11,12 @@ DESIGN (schema v2)
                       Nothing derived is stored, so numbers can never drift out of sync with the legs.
                       The view is plain SQL: open the .db from DuckDB/Excel/BI tools and query it directly.
 
+SEGMENTS (schema v5)
+  Every leg carries its own instrument (equity share, future, call or put with expiry/strike), so one trade
+  can be a single stock, a futures position, one option or a multi-leg strategy (spread, strangle, condor).
+  Derived in the views, never stored:  segment (EQ / FNO),  style (INTRADAY / SWING, from the leg dates unless
+  overridden on the trade),  dte (days to expiry at entry). P&L is computed per instrument and summed.
+
 Evolving it later
   * add a column/table  -> append a step to MIGRATIONS (never edit old steps). The DB is backed up
                            before any migration, and each migration runs in one transaction.
@@ -35,6 +41,10 @@ BACKUP_KEEP = 14
 PRODUCTS = ["MIS", "CNC", "NRML"]
 EXCHANGES = ["NSE", "BSE", "NFO", "BFO", "MCX", "CDS"]
 ACTIONS = ["BUY", "SELL"]
+INST_TYPES = ["EQ", "FUT", "CE", "PE"]
+STRATEGIES = ["Long call/put", "Short option", "Futures", "Spread", "Straddle/Strangle", "Iron condor/butterfly", "Other"]
+STYLES = ["INTRADAY", "SWING"]
+INSTRUMENT_RE = re.compile(r"[A-Z0-9&_\-]{1,40}")
 TAG_KINDS = ["setup", "emotion", "mistake", "custom"]
 DEFAULT_TAGS = {
     "setup": ["Breakout", "Pullback", "Trend follow", "Reversal", "Gap", "Range", "News/Event", "Investment"],
@@ -133,30 +143,49 @@ def _migrate_v2(con):
     con.execute("DROP TABLE journal_entries_v1")
 
 
-_VIEWS = ["""CREATE VIEW v_journal_calc AS
+_VIEWS = ["""CREATE VIEW v_journal_inst AS
+        SELECT l.entry_id, COALESCE(l.instrument, e.symbol) AS inst, MAX(l.inst_type) AS inst_type,
+               MIN(l.expiry) AS expiry,
+               COALESCE(SUM(CASE WHEN l.action = 'BUY'  THEN l.quantity END), 0)           AS bq,
+               COALESCE(SUM(CASE WHEN l.action = 'SELL' THEN l.quantity END), 0)           AS sq,
+               COALESCE(SUM(CASE WHEN l.action = 'BUY'  THEN l.quantity * l.price END), 0) AS bv,
+               COALESCE(SUM(CASE WHEN l.action = 'SELL' THEN l.quantity * l.price END), 0) AS sv
+        FROM journal_legs l JOIN journal_entries e ON e.id = l.entry_id
+        GROUP BY l.entry_id, COALESCE(l.instrument, e.symbol)""",
+          """CREATE VIEW v_journal_calc AS
         SELECT e.id, e.trade_date, e.symbol, e.exchange, e.product, e.side, e.stop_loss, e.target,
-               e.rating, e.source,
+               e.rating, e.source, e.strategy, e.max_risk, e.style_override,
                COALESCE(SUM(CASE WHEN l.action =  e.side THEN l.quantity END), 0) AS open_qty,
                COALESCE(SUM(CASE WHEN l.action <> e.side THEN l.quantity END), 0) AS close_qty,
                SUM(CASE WHEN l.action =  e.side THEN l.quantity * l.price END)    AS open_value,
                SUM(CASE WHEN l.action <> e.side THEN l.quantity * l.price END)    AS close_value,
                COALESCE(SUM(l.charges), 0)
                  + (SELECT COALESCE(SUM(c.amount), 0) FROM journal_charges c WHERE c.entry_id = e.id) AS charges,
-               MIN(l.leg_date) AS first_leg, MAX(l.leg_date) AS last_leg
+               MIN(l.leg_date) AS first_leg, MAX(l.leg_date) AS last_leg,
+               x.n_inst AS n_inst, x.open_insts AS open_insts,
+               CASE WHEN x.fno > 0 THEN 'FNO' ELSE 'EQ' END AS segment,
+               x.expiry AS expiry, x.gross_pnl AS gross_pnl
         FROM journal_entries e LEFT JOIN journal_legs l ON l.entry_id = e.id
+        LEFT JOIN (SELECT entry_id, COUNT(*) AS n_inst, SUM(bq <> sq) AS open_insts,
+                          MAX(inst_type <> 'EQ') AS fno, MIN(expiry) AS expiry,
+                          SUM(CASE WHEN bq > 0 AND sq > 0 THEN (sv / sq - bv / bq) * MIN(bq, sq) END) AS gross_pnl
+                   FROM v_journal_inst GROUP BY entry_id) x ON x.entry_id = e.id
         GROUP BY e.id""",
           """CREATE VIEW v_journal_trades AS
         SELECT c.*,
-               c.open_value  / NULLIF(c.open_qty, 0)  AS avg_entry,
-               c.close_value / NULLIF(c.close_qty, 0) AS avg_exit,
+               CASE WHEN c.n_inst = 1 THEN c.open_value  / NULLIF(c.open_qty, 0)  END AS avg_entry,
+               CASE WHEN c.n_inst = 1 THEN c.close_value / NULLIF(c.close_qty, 0) END AS avg_exit,
                MIN(c.open_qty, c.close_qty)           AS closed_qty,
-               CASE WHEN c.open_qty > 0 AND c.close_qty >= c.open_qty THEN 'CLOSED' ELSE 'OPEN' END AS status,
-               CASE WHEN c.close_qty > 0 THEN
-                    (c.close_value / c.close_qty - c.open_value / c.open_qty) * MIN(c.open_qty, c.close_qty)
-                    * (CASE WHEN c.side = 'BUY' THEN 1 ELSE -1 END) END                      AS gross_pnl,
-               CASE WHEN c.stop_loss IS NOT NULL AND c.open_qty > 0
-                    THEN ABS(c.open_value / c.open_qty - c.stop_loss) * c.open_qty END       AS risk,
-               CAST(julianday(c.last_leg) - julianday(c.first_leg) AS INTEGER)               AS holding_days
+               CASE WHEN c.first_leg IS NOT NULL AND c.open_insts = 0 THEN 'CLOSED' ELSE 'OPEN' END AS status,
+               COALESCE(CASE WHEN c.n_inst = 1 AND c.stop_loss IS NOT NULL AND c.open_qty > 0
+                             THEN ABS(c.open_value / c.open_qty - c.stop_loss) * c.open_qty END,
+                        c.max_risk)                                                              AS risk,
+               CAST(julianday(c.last_leg) - julianday(c.first_leg) AS INTEGER)               AS holding_days,
+               COALESCE(c.style_override,
+                        CASE WHEN c.open_insts = 0 THEN CASE WHEN c.first_leg = c.last_leg THEN 'INTRADAY' ELSE 'SWING' END
+                             ELSE CASE WHEN c.first_leg < date('now', 'localtime') THEN 'SWING' ELSE 'INTRADAY' END END)
+                                                                                                 AS style,
+               CASE WHEN c.expiry IS NOT NULL THEN CAST(julianday(c.expiry) - julianday(c.first_leg) AS INTEGER) END AS dte
         FROM v_journal_calc c""",
           """CREATE VIEW v_journal_results AS
         SELECT t.*, t.gross_pnl - t.charges AS net_pnl,
@@ -170,7 +199,7 @@ _VIEWS = ["""CREATE VIEW v_journal_calc AS
                (SELECT GROUP_CONCAT(g.name, ', ') FROM journal_entry_tags x JOIN journal_tags g ON g.id = x.tag_id
                  WHERE x.entry_id = t.id AND g.kind = 'custom')  AS custom_tags
         FROM v_journal_trades t"""]
-VIEW_NAMES = ["v_journal_results", "v_journal_trades", "v_journal_calc"]  # drop order
+VIEW_NAMES = ["v_journal_results", "v_journal_trades", "v_journal_calc", "v_journal_inst"]  # drop order
 
 _V3 = ("""CREATE TABLE journal_attachments (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -192,8 +221,19 @@ _V4 = ("""CREATE TABLE journal_charges (
             UNIQUE (entry_id, kind, source_key))""",
        "CREATE INDEX ix_journal_charges_entry ON journal_charges (entry_id)")
 
+_V5 = ("ALTER TABLE journal_entries ADD COLUMN strategy TEXT NOT NULL DEFAULT ''",
+       "ALTER TABLE journal_entries ADD COLUMN max_risk REAL CHECK (max_risk IS NULL OR max_risk > 0)",
+       "ALTER TABLE journal_entries ADD COLUMN style_override TEXT "
+       "CHECK (style_override IS NULL OR style_override IN ('INTRADAY','SWING'))",
+       "ALTER TABLE journal_legs ADD COLUMN instrument TEXT",   # NULL = the entry's own symbol (equity)
+       "ALTER TABLE journal_legs ADD COLUMN inst_type TEXT NOT NULL DEFAULT 'EQ' "
+       "CHECK (inst_type IN ('EQ','FUT','CE','PE'))",
+       "ALTER TABLE journal_legs ADD COLUMN expiry TEXT",
+       "ALTER TABLE journal_legs ADD COLUMN strike REAL",
+       "ALTER TABLE journal_legs ADD COLUMN lot_size INTEGER")
+
 # Append new steps; never edit old ones. A step is a tuple of SQL strings or a callable(con).
-MIGRATIONS = [_V1, _migrate_v2, _V3, _V4]
+MIGRATIONS = [_V1, _migrate_v2, _V3, _V4, _V5]
 
 
 def _refresh_views(con):
@@ -303,6 +343,15 @@ def _date(v, name):
     return d
 
 
+def _expiry(v, name="Expiry"):
+    """Contract expiry (future dates are normal here). Returns an ISO string."""
+    try:
+        return (v.date() if isinstance(v, datetime) else v if isinstance(v, date)
+                else datetime.strptime(str(v)[:10], "%Y-%m-%d").date()).isoformat()
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a date.") from None
+
+
 def validate_leg(leg: dict) -> dict:
     if leg.get("action") not in ACTIONS:
         raise ValueError("Each leg needs an action (BUY or SELL).")
@@ -315,8 +364,38 @@ def validate_leg(leg: dict) -> dict:
     ch = _num(leg.get("charges"), "Charges") or 0.0
     if ch < 0:
         raise ValueError("Charges cannot be negative.")
+    kind = str(leg.get("inst_type") or "EQ").upper()
+    if kind not in INST_TYPES:
+        raise ValueError(f"Instrument type must be one of {', '.join(INST_TYPES)}.")
+    expiry = strike = lot = None
+    if kind != "EQ":
+        if leg.get("expiry") in (None, ""):
+            raise ValueError("Futures and options legs need an expiry date.")
+        expiry = _expiry(leg.get("expiry"))
+        if expiry < _date(leg.get("leg_date"), "Leg date").isoformat():
+            raise ValueError("A leg cannot be dated after the contract's expiry.")
+        if kind in ("CE", "PE"):
+            strike = _num(leg.get("strike"), "Strike", required=True)
+            if strike <= 0:
+                raise ValueError("Strike must be greater than 0.")
+        ls = _num(leg.get("lot_size"), "Lot size")
+        if ls is not None:
+            if ls <= 0 or ls != int(ls) or ls > 1_000_000:
+                raise ValueError("Lot size must be a positive whole number.")
+            lot = int(ls)
+    inst = str(leg.get("instrument") or "").strip().upper() or None
+    if inst and not INSTRUMENT_RE.fullmatch(inst):
+        raise ValueError("Instrument name: letters, digits and & _ - only (e.g. NIFTY25DEC24500CE).")
     return {"leg_date": _date(leg.get("leg_date"), "Leg date").isoformat(), "action": leg["action"],
-            "quantity": int(q), "price": p, "charges": ch, "source_key": leg.get("source_key")}
+            "quantity": int(q), "price": p, "charges": ch, "source_key": leg.get("source_key"),
+            "instrument": inst, "inst_type": kind, "expiry": expiry, "strike": strike, "lot_size": lot}
+
+
+def _auto_instrument(symbol: str, leg: dict) -> str:
+    """Readable contract name when none was supplied, e.g. NIFTY25DEC2024500CE."""
+    exp = datetime.strptime(leg["expiry"], "%Y-%m-%d")
+    name = f"{symbol}{exp:%d%b%y}".upper()
+    return name + (f"{leg['strike']:g}{leg['inst_type']}" if leg["inst_type"] in ("CE", "PE") else "FUT")
 
 
 def validate_tags(tags: dict | None) -> dict:
@@ -348,34 +427,75 @@ def validate(entry: dict, legs: list[dict], tags: dict | None = None):
         raise ValueError(f"{sym} is an ETF - ETF trades are excluded from the journal "
                          "(edit config/etf_symbols.txt if this is wrong).")
     e["symbol"] = sym
+    clean_legs = [validate_leg(leg) for leg in legs]
+    if not clean_legs:
+        raise ValueError("Add at least one leg (your entry fill).")
+    fno = any(l["inst_type"] != "EQ" for l in clean_legs)
+    if fno and any(l["inst_type"] == "EQ" for l in clean_legs):
+        raise ValueError("Do not mix equity and F&O legs in one trade - log them as separate trades.")
+    if not fno and is_etf(sym):
+        raise ValueError(f"{sym} is an ETF - ETF trades are excluded from the journal "
+                         "(edit config/etf_symbols.txt if this is wrong).")
     for k, allowed in (("exchange", EXCHANGES), ("product", PRODUCTS)):
         if entry.get(k) not in allowed:
             raise ValueError(f"{k.capitalize()} must be one of {', '.join(allowed)}.")
         e[k] = entry[k]
-
-    clean_legs = [validate_leg(leg) for leg in legs]
-    if not clean_legs:
-        raise ValueError("Add at least one leg (your entry fill).")
+    if fno and e["product"] == "CNC":
+        raise ValueError("F&O trades use product MIS or NRML, not CNC.")
+    if fno and e["exchange"] not in ("NFO", "BFO", "MCX", "CDS"):
+        raise ValueError("F&O trades use exchange NFO (or BFO / MCX / CDS).")
     if any(l["leg_date"] < e["trade_date"] for l in clean_legs):
         raise ValueError("A leg cannot be dated before the trade date.")
+    for l in clean_legs:
+        if fno and not l["instrument"]:
+            l["instrument"] = _auto_instrument(sym, l)
+        elif not fno:
+            l["instrument"] = None  # equity legs belong to the trade's own symbol
     clean_legs.sort(key=lambda l: l["leg_date"])  # stable: row order kept within a day
     e["side"] = clean_legs[0]["action"]
-    open_q = sum(l["quantity"] for l in clean_legs if l["action"] == e["side"])
-    close_q = sum(l["quantity"] for l in clean_legs if l["action"] != e["side"])
-    if close_q > open_q:
-        raise ValueError(f"Exit quantity ({close_q}) is more than entry quantity ({open_q}).")
 
-    avg_entry = sum(l["quantity"] * l["price"] for l in clean_legs if l["action"] == e["side"]) / open_q
+    # quantity checks per instrument: the first fill of each instrument sets its direction
+    by_inst: dict = {}
+    for l in clean_legs:
+        by_inst.setdefault(l["instrument"] or sym, []).append(l)
+    for inst, ls in by_inst.items():
+        d = ls[0]["action"]
+        oq = sum(x["quantity"] for x in ls if x["action"] == d)
+        cq = sum(x["quantity"] for x in ls if x["action"] != d)
+        if cq > oq:
+            raise ValueError(f"{inst}: exit quantity ({cq}) is more than entry quantity ({oq}).")
+        if len({x["inst_type"] for x in ls}) > 1:
+            raise ValueError(f"{inst}: one instrument cannot be both equity and F&O.")
+
     e["stop_loss"], e["target"] = _num(entry.get("stop_loss"), "Stop-loss"), _num(entry.get("target"), "Target")
     e["stop_loss"] = e["stop_loss"] or None  # 0 / blank = not set
     e["target"] = e["target"] or None
-    long_ = e["side"] == "BUY"
-    if e["stop_loss"] is not None and ((long_ and e["stop_loss"] >= avg_entry) or
-                                       (not long_ and e["stop_loss"] <= avg_entry)):
-        raise ValueError("Stop-loss must be below entry for a BUY, above entry for a SELL.")
-    if e["target"] is not None and ((long_ and e["target"] <= avg_entry) or
-                                    (not long_ and e["target"] >= avg_entry)):
-        raise ValueError("Target must be above entry for a BUY, below entry for a SELL.")
+    if len(by_inst) > 1 and (e["stop_loss"] or e["target"]):
+        raise ValueError("Stop-loss / target apply to single-instrument trades. For a strategy, enter its Max risk instead.")
+    if len(by_inst) == 1:
+        ls = clean_legs
+        open_q = sum(l["quantity"] for l in ls if l["action"] == e["side"])
+        avg_entry = sum(l["quantity"] * l["price"] for l in ls if l["action"] == e["side"]) / open_q
+        long_ = e["side"] == "BUY"
+        if e["stop_loss"] is not None and ((long_ and e["stop_loss"] >= avg_entry) or
+                                           (not long_ and e["stop_loss"] <= avg_entry)):
+            raise ValueError("Stop-loss must be below entry for a BUY, above entry for a SELL.")
+        if e["target"] is not None and ((long_ and e["target"] <= avg_entry) or
+                                        (not long_ and e["target"] >= avg_entry)):
+            raise ValueError("Target must be above entry for a BUY, below entry for a SELL.")
+
+    strat = str(entry.get("strategy") or "").strip()
+    if strat and strat not in STRATEGIES:
+        raise ValueError(f"Strategy must be one of: {', '.join(STRATEGIES)}.")
+    e["strategy"] = strat if fno else ""
+    mr = _num(entry.get("max_risk"), "Max risk")
+    if mr is not None and mr < 0:
+        raise ValueError("Max risk cannot be negative.")
+    e["max_risk"] = mr or None
+    so = str(entry.get("style_override") or "").strip().upper()
+    if so and so not in STYLES:
+        raise ValueError("Style must be INTRADAY or SWING.")
+    e["style_override"] = so or None
 
     r = entry.get("rating")
     if r in (None, 0, ""):
@@ -417,8 +537,9 @@ def _set_tags(con, entry_id: int, tags: dict) -> None:
 
 
 _E_COLS = ["trade_date", "symbol", "exchange", "product", "side", "stop_loss", "target", "rationale",
-           "lessons", "rating", "extra"]
-_L_COLS = ["leg_date", "action", "quantity", "price", "charges", "source_key"]
+           "lessons", "rating", "extra", "strategy", "max_risk", "style_override"]
+_L_COLS = ["leg_date", "action", "quantity", "price", "charges", "source_key",
+           "instrument", "inst_type", "expiry", "strike", "lot_size"]
 
 
 def _insert_legs(con, entry_id, legs):
@@ -439,14 +560,18 @@ def add_entry(entry: dict, legs: list[dict], tags: dict | None = None, source="m
         return cur.lastrowid
 
 
+def _write_entry(con, entry_id: int, e: dict, ls: list, tg: dict) -> None:
+    con.execute(f"UPDATE journal_entries SET {','.join(k + '=?' for k in _E_COLS)},updated_at=? WHERE id=?",
+                [e[k] for k in _E_COLS] + [_now(), int(entry_id)])
+    con.execute("DELETE FROM journal_legs WHERE entry_id=?", (int(entry_id),))
+    _insert_legs(con, int(entry_id), ls)
+    _set_tags(con, int(entry_id), {k: tg.get(k, []) for k in TAG_KINDS})
+
+
 def update_entry(entry_id: int, entry: dict, legs: list[dict], tags: dict | None = None) -> None:
     e, ls, tg = validate(entry, legs, tags)
     with connect() as con:
-        con.execute(f"UPDATE journal_entries SET {','.join(k + '=?' for k in _E_COLS)},updated_at=? WHERE id=?",
-                    [e[k] for k in _E_COLS] + [_now(), int(entry_id)])
-        con.execute("DELETE FROM journal_legs WHERE entry_id=?", (int(entry_id),))
-        _insert_legs(con, int(entry_id), ls)
-        _set_tags(con, int(entry_id), {k: tg.get(k, []) for k in TAG_KINDS})
+        _write_entry(con, entry_id, e, ls, tg)
 
 
 def delete_entry(entry_id: int) -> None:
@@ -487,8 +612,9 @@ def set_contract_charges(entry_id: int, source_key: str, charges: dict) -> None:
                         (int(entry_id), kind, a, str(source_key), _now()))
 
 
-def charges_breakdown(start: date | None = None, end: date | None = None) -> dict:
-    """Total of each tax/fee kind for trades in a date range (ETFs excluded), plus hand-entered fill charges."""
+def charges_breakdown(start: date | None = None, end: date | None = None, entry_ids: list[int] | None = None) -> dict:
+    """Total of each tax/fee kind for trades in a date range (ETFs excluded), optionally only for given trade ids
+    (used to follow the analytics segment/style filter)."""
     sql = ("SELECT e.symbol AS symbol, c.kind AS kind, SUM(c.amount) AS amt FROM journal_charges c "
            "JOIN journal_entries e ON e.id=c.entry_id WHERE 1=1")
     args = []
@@ -496,6 +622,9 @@ def charges_breakdown(start: date | None = None, end: date | None = None) -> dic
         sql += " AND e.trade_date >= ?"; args.append(start.isoformat())
     if end:
         sql += " AND e.trade_date <= ?"; args.append(end.isoformat())
+    if entry_ids is not None:
+        ids = [int(i) for i in entry_ids][:5000]
+        sql += f" AND e.id IN ({','.join('?' * len(ids)) or 'NULL'})"; args += ids
     out = dict.fromkeys(CHARGE_KINDS, 0.0)
     with connect() as con:
         for r in con.execute(sql + " GROUP BY e.symbol, c.kind", args):
@@ -593,8 +722,13 @@ def delete_attachment(attachment_id: int) -> None:
 
 
 # ------------------------------------------------------------------ reads
-def list_trades(start: date | None = None, end: date | None = None, symbol: str = "") -> list[sqlite3.Row]:
+def list_trades(start: date | None = None, end: date | None = None, symbol: str = "",
+                segment: str = "", style: str = "") -> list[sqlite3.Row]:
     sql, args = "SELECT * FROM v_journal_results WHERE 1=1", []
+    if segment in ("EQ", "FNO"):
+        sql += " AND segment = ?"; args.append(segment)
+    if style in STYLES:
+        sql += " AND style = ?"; args.append(style)
     if start:
         sql += " AND trade_date >= ?"; args.append(start.isoformat())
     if end:
@@ -637,34 +771,95 @@ def summary(rows) -> dict:
 
 
 # ------------------------------------------------------------------ Kite import
+FNO_EXCHANGES = ("NFO", "BFO", "MCX", "CDS")
+_META_CACHE: dict = {}
+
+
+def _fno_meta(kite, exch: str, symbols: set) -> dict:
+    """Contract details (underlying, CE/PE/FUT, expiry, strike, lot size) for the traded F&O symbols, from
+    Kite's instrument list (downloaded once per exchange per day)."""
+    key = (exch, date.today())
+    if key not in _META_CACHE:
+        _META_CACHE.clear()
+        _META_CACHE[key] = {i["tradingsymbol"]: i for i in kite.instruments(exch)}
+    return {sym: _META_CACHE[key][sym] for sym in symbols if sym in _META_CACHE[key]}
+
+
+def _open_entry_for(con, inst: str, first_action: str):
+    """A journal trade that still holds this contract open in the direction these fills would close
+    (long and the first fill is a SELL, or short and it is a BUY)."""
+    r = con.execute("SELECT entry_id, bq - sq AS net FROM v_journal_inst WHERE inst=? AND bq<>sq "
+                    "ORDER BY entry_id DESC LIMIT 1", (inst,)).fetchone()
+    if r and ((r["net"] > 0 and first_action == "SELL") or (r["net"] < 0 and first_action == "BUY")):
+        return r["entry_id"]
+    return None
+
+
 def import_from_kite(kite, day: date | None = None) -> dict:
-    """Create/extend journal trades from today's Kite fills. One trade per symbol+product, one leg per fill.
-    ETFs are skipped. Idempotent: fills are keyed by Kite's trade_id, so re-running only adds new fills."""
+    """Create/extend journal trades from today's Kite fills. One trade per contract/symbol + product, one leg per fill.
+    F&O fills get their contract details from Kite's instrument list, and a fill that closes a position carried
+    over from an earlier day is added to that open trade. ETFs are skipped. Idempotent: every fill is keyed by
+    Kite's trade_id, so re-running only adds new fills (even after trades were merged or edited)."""
     day = day or date.today()
     groups: dict[tuple, list] = {}
     for t in kite.trades():
         groups.setdefault((t["exchange"], t["tradingsymbol"], t["product"]), []).append(t)
 
+    with connect() as con:
+        known = {r[0] for r in con.execute("SELECT source_key FROM journal_legs WHERE source_key IS NOT NULL")}
+    meta: dict = {}
+    for exch in {g[0] for g in groups if g[0] in FNO_EXCHANGES}:
+        try:
+            meta.update({(exch, k): v for k, v in _fno_meta(
+                kite, exch, {g[1] for g in groups if g[0] == exch}).items()})
+        except Exception as ex:  # the instrument list is optional enrichment: report and skip F&O only
+            for g in groups:
+                if g[0] == exch:
+                    meta[(exch, g[1])] = None
+
     res = {"trades": 0, "legs": 0, "skipped": 0, "etf": 0}
     for (exch, sym, prod), fills in groups.items():
         try:
-            if is_etf(sym):
+            fno = exch in FNO_EXCHANGES
+            if not fno and is_etf(sym):
                 res["etf"] += 1
                 continue
             fills.sort(key=lambda t: str(t.get("fill_timestamp") or t.get("order_timestamp") or ""))
             if prod not in PRODUCTS or exch not in EXCHANGES or (prod == "CNC" and fills[0]["transaction_type"] == "SELL"):
                 res["skipped"] += 1  # unsupported, or selling old holdings rather than a new trade
                 continue
+            info = None
+            if fno:
+                info = meta.get((exch, sym))
+                if not info or info.get("instrument_type") not in ("CE", "PE", "FUT"):
+                    raise ValueError("could not identify the contract from Kite's instrument list")
             key = f"kite:{day}:{exch}:{sym}:{prod}"
-            legs = [{"leg_date": day, "action": t["transaction_type"], "quantity": t["quantity"],
-                     "price": t["average_price"], "charges": 0, "source_key": f"kite-fill:{t['trade_id']}"}
-                    for t in fills]
-            row = None
+            legs = []
+            for t in fills:
+                leg = {"leg_date": day, "action": t["transaction_type"], "quantity": t["quantity"],
+                       "price": t["average_price"], "charges": 0, "source_key": f"kite-fill:{t['trade_id']}"}
+                if fno:
+                    exp = info.get("expiry")
+                    leg.update({"instrument": sym, "inst_type": info["instrument_type"],
+                                "expiry": exp.isoformat() if hasattr(exp, "isoformat") else exp,
+                                "strike": info.get("strike") or None, "lot_size": info.get("lot_size") or None})
+                legs.append(leg)
+            legs = [l for l in legs if l["source_key"] not in known]  # fills already journaled (maybe merged/edited)
             with connect() as con:
                 row = con.execute("SELECT id FROM journal_entries WHERE source_key=?", (key,)).fetchone()
+                carried = _open_entry_for(con, sym, fills[0]["transaction_type"]) if (fno and not row and legs) else None
             if row is None:
-                add_entry({"trade_date": day, "symbol": sym, "exchange": exch, "product": prod}, legs,
-                          source="kite", source_key=key)
+                if not legs:
+                    continue
+                if carried:  # these fills close/extend a position opened on an earlier day
+                    cur = get_entry(carried)
+                    update_entry(carried, cur, cur["legs"] + legs, cur["tags"])
+                    res["legs"] += len(legs)
+                    continue
+                underlying = (info.get("name") or sym) if fno else sym
+                entry = {"trade_date": day, "symbol": str(underlying).upper().replace(" ", ""), "exchange": exch,
+                         "product": prod}
+                add_entry(entry, legs, source="kite", source_key=key)
                 res["trades"] += 1
                 res["legs"] += len(legs)
                 continue
@@ -672,13 +867,50 @@ def import_from_kite(kite, day: date | None = None) -> dict:
             # Kite is the source of truth for fills of Kite-sourced trades: keep legs already keyed to a Kite fill,
             # add new fills, and drop unkeyed leftovers (they would otherwise be double counted).
             keyed = [l for l in cur["legs"] if str(l["source_key"] or "").startswith("kite-fill:")]
-            have = {l["source_key"] for l in keyed}
-            new = [l for l in legs if l["source_key"] not in have]
             stale = len(cur["legs"]) - len(keyed)
-            if new or stale:
-                update_entry(row["id"], cur, [dict(l) for l in keyed] + new, cur["tags"])
-                res["legs"] += len(new)
+            if legs or stale:
+                update_entry(row["id"], cur, [dict(l) for l in keyed] + legs, cur["tags"])
+                res["legs"] += len(legs)
         except ValueError as ex:  # e.g. an intraday reversal or a malformed fill: skip it, keep the rest
             res["skipped"] += 1
             res.setdefault("errors", []).append(f"{sym}: {ex}")
     return res
+
+
+def merge_entries(entry_ids: list[int], strategy: str = "") -> int:
+    """Combine several F&O trades on the same underlying into one multi-contract strategy (spread, strangle,
+    condor...). Legs, tags, charges and screenshots move to the first trade; the others are removed. All or nothing."""
+    ids = sorted({int(i) for i in entry_ids})
+    if len(ids) < 2:
+        raise ValueError("Select at least two trades to combine.")
+    ents = [get_entry(i) for i in ids]
+    if any(e is None for e in ents):
+        raise ValueError("Trade not found.")
+    if any(not any(l["inst_type"] != "EQ" for l in e["legs"]) for e in ents):
+        raise ValueError("Only F&O trades can be combined into a strategy.")
+    if len({e["symbol"] for e in ents}) > 1 or len({e["exchange"] for e in ents}) > 1:
+        raise ValueError("Trades must share the same underlying and exchange.")
+    legs = [{k: v for k, v in l.items() if k != "id"} for e in ents for l in e["legs"]]
+    tags = {k: list(dict.fromkeys(t for e in ents for t in e["tags"].get(k, [])))[:MAX_TAGS_PER_KIND]
+            for k in TAG_KINDS}
+    entry = dict(ents[0], strategy=strategy or ents[0].get("strategy") or "", stop_loss=None, target=None,
+                 trade_date=min(e["trade_date"] for e in ents))
+    e, ls, tg = validate(entry, legs, tags)  # fails before anything is touched
+    first, others = ids[0], ids[1:]
+    with connect() as con:  # one transaction: all of it happens or none of it
+        for o in others:
+            con.execute("DELETE FROM journal_legs WHERE entry_id=?", (o,))  # frees the keyed fills for re-insert
+        _write_entry(con, first, e, ls, tg)
+        for o in others:
+            con.execute("UPDATE OR IGNORE journal_charges SET entry_id=? WHERE entry_id=?", (first, o))
+            con.execute("UPDATE journal_attachments SET entry_id=? WHERE entry_id=?", (first, o))
+            con.execute("DELETE FROM journal_entries WHERE id=?", (o,))  # cascades what is left
+    for o in others:  # attachment files live in per-trade folders
+        src = _attach_dir() / str(o)
+        if src.exists():
+            dst = _attach_dir() / str(first)
+            dst.mkdir(parents=True, exist_ok=True)
+            for f in src.iterdir():
+                shutil.move(str(f), str(dst / f.name))
+            shutil.rmtree(src, ignore_errors=True)
+    return first
