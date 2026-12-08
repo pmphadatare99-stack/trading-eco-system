@@ -1,4 +1,6 @@
-# Trading Ecosystem (Zerodha / Kite Connect)
+# 📉 BestLoser - trading ecosystem (Zerodha / Kite Connect)
+
+(App name and symbol live in `core/brand.py`.)
 
 Personal toolkit: dashboard, journal, scanner, research, strategies, bot.
 **Safety rule: nothing places real orders until the bot stage, and only after weeks of paper trading.**
@@ -40,3 +42,25 @@ python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 .venv\Scripts\python login.py
 ```
+
+## Trade journal (data + design)
+- **Where:** `data/journal.db` (SQLite, local, git-ignored). Daily backups in `data/backups/` (last 14), plus an
+  automatic copy before any schema migration. Copy `data/` to move or back up your journal.
+- **Model:** a *trade* (`journal_entries`: symbol, stop, target, why, lessons, rating) has many *legs*
+  (`journal_legs`: every buy/sell fill, so scale-ins, partial exits and charges work), and many *tags*
+  (`journal_tags` by kind: setup / emotion / mistake / custom). P&L, average entry/exit, status, R-multiple and
+  holding days are **derived** in the SQL view `v_journal_results`, never stored, so they cannot go stale.
+- **Pages:** *Trade Journal* (log / import from Kite / edit) and *Journal Analytics* (win rate, profit factor,
+  expectancy, drawdown, P&L by setup / emotion / mistake / symbol / weekday).
+- **Extending:** new column or table -> append a step to `MIGRATIONS` in `journal/store.py` (never edit old steps);
+  new analysis -> add a function in `journal/analytics.py`; throwaway fields -> `journal_entries.extra` (JSON).
+  You can also open `journal.db` in DuckDB, Excel/Power Query or a notebook and query `v_journal_results`.
+- **Tests:** `.venv\Scripts\python -m pytest tests -q` (temp database; never touches your real journal).
+
+### Contract notes -> exact taxes per trade
+Journal page -> **Contract notes (taxes)** tab: upload the Zerodha contract note PDF(s) and enter the PDF password
+(your PAN; used in memory only, never stored). The note's brokerage, exchange fees, GST, STT, SEBI fees and stamp
+duty are split across symbols (brokerage exact; others by traded value; ETFs dropped), cross-checked against the
+note's own totals, and saved per trade in `journal_charges`. Net P&L and **Journal Analytics** then include them.
+Re-importing a note replaces its earlier figures (keyed by contract note number), so nothing is double counted.
+Code: `journal/contract_note.py`. Needs `pypdf` and `cryptography` (in requirements.txt).

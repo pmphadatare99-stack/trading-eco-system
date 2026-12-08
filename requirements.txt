@@ -2,3 +2,5 @@ kiteconnect
 pandas
 python-dotenv
 streamlit
+pypdf
+cryptography

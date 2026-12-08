@@ -1,0 +1,26 @@
+[server]
+address = "127.0.0.1"        # never expose the app (and your broker session) to the network
+headless = true
+enableXsrfProtection = true
+enableCORS = true
+maxUploadSize = 5            # MB, matches the journal screenshot limit
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+
+# Look & feel. Palette comes from the BestLoser logo; gain/loss colours pass the data-viz validator
+# (colour-blind separation, contrast) and are always paired with +/- signs and arrows.
+[theme]
+base = "dark"
+primaryColor = "#FFC233"
+backgroundColor = "#12101F"
+secondaryBackgroundColor = "#1B1830"
+textColor = "#F3F1FA"
+greenColor = "#22B88A"
+redColor = "#FF5A4D"
+borderColor = "#2E2A4A"
+baseRadius = "0.75rem"
+font = "sans-serif"

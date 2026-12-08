@@ -1,0 +1,253 @@
+"""BestLoser look & feel, shared by every page.
+
+Design rules (see the data-viz method this follows)
+  * One dark surface family from the logo (navy); text uses text tokens, never a series colour.
+  * Gain/loss = a validated polarity pair (green #22B88A / red #FF5A4D) and is ALWAYS paired with a sign
+    and an arrow (▲ ▼), so colour is never the only cue (colour-blind safe).
+  * Hero number first, then a KPI row, then charts, then the table.
+  * Thin marks, rounded bar ends on the baseline, hairline solid grid, tooltips on every mark.
+  * Static CSS/HTML only: user-entered text is never placed into HTML.
+"""
+from pathlib import Path
+
+import altair as alt
+import pandas as pd
+import streamlit as st
+
+from core.brand import APP_ICON
+
+ASSETS = Path(__file__).resolve().parent.parent / "assets"
+
+BG, CARD, RAISED, LINE = "#12101F", "#1B1830", "#242040", "#2E2A4A"
+TEXT, MUTED = "#F3F1FA", "#A8A3C4"
+GAIN, LOSS, ACCENT, SERIES = "#22B88A", "#FF5A4D", "#FFC233", "#338CED"
+
+CSS = f"""
+<style>
+.block-container {{ padding-top: 2.2rem; padding-bottom: 4rem; max-width: 1320px; }}
+html, body, [data-testid="stAppViewContainer"] {{ font-feature-settings: "tnum" 1, "cv11" 1; }}
+h1, h2, h3 {{ letter-spacing: -0.01em; }}
+
+/* page header */
+.bl-header {{ display:flex; align-items:baseline; gap:.9rem; margin: 0 0 .4rem 0; flex-wrap:wrap; }}
+.bl-header h1 {{ font-size: 1.85rem; font-weight: 700; margin: 0; padding: 0; color: {TEXT}; }}
+.bl-header .sub {{ color: {MUTED}; font-size: .95rem; }}
+.bl-section {{ margin: 1.6rem 0 .5rem 0; font-size: 1.05rem; font-weight: 650; color: {TEXT}; }}
+.bl-section small {{ color: {MUTED}; font-weight: 400; margin-left: .5rem; font-size: .82rem; }}
+
+/* hero number */
+.bl-hero {{ background: linear-gradient(160deg, {RAISED} 0%, {CARD} 70%); border: 1px solid {LINE};
+           border-radius: 18px; padding: 22px 26px; min-height: 252px; box-sizing: border-box; }}
+.bl-hero .label {{ color: {MUTED}; font-size: .78rem; letter-spacing: .08em; text-transform: uppercase; }}
+.bl-hero .value {{ font-size: 3.1rem; font-weight: 700; line-height: 1.1; margin: .25rem 0 .55rem 0; color: {TEXT};
+                  font-variant-numeric: tabular-nums; }}
+.bl-hero .note {{ color: {MUTED}; font-size: .85rem; margin-top: .7rem; }}
+.bl-chip {{ display:inline-flex; align-items:center; gap:.35rem; padding: .22rem .65rem; border-radius: 999px;
+           font-size: .9rem; font-weight: 600; font-variant-numeric: tabular-nums; }}
+.bl-chip.gain {{ color: {GAIN}; background: {GAIN}22; }}
+.bl-chip.loss {{ color: {LOSS}; background: {LOSS}22; }}
+.bl-chip.flat {{ color: {MUTED}; background: {LINE}; }}
+
+/* KPI cards (st.metric) */
+[data-testid="stMetric"] {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 14px; padding: 14px 18px; min-height: 118px; }}
+[data-testid="stMetricLabel"] p {{ color: {MUTED}; font-size: .74rem; letter-spacing: .06em; text-transform: uppercase; white-space: normal; line-height: 1.25; }}
+[data-testid="stMetricValue"] {{ font-size: 1.55rem; font-weight: 650; font-variant-numeric: tabular-nums; }}
+[data-testid="stMetricDelta"] {{ font-variant-numeric: tabular-nums; font-weight: 600; }}
+
+/* tabs, buttons, inputs */
+[data-baseweb="tab-list"] {{ gap: .4rem; border-bottom: 1px solid {LINE}; }}
+[data-baseweb="tab"] {{ height: 2.6rem; padding: 0 .9rem; color: {MUTED}; }}
+[data-baseweb="tab"][aria-selected="true"] {{ color: {TEXT}; }}
+[data-baseweb="tab-highlight"] {{ background-color: {ACCENT}; height: 3px; border-radius: 3px; }}
+.stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primaryFormSubmit"],
+[data-testid="stBaseLinkButton-primary"] {{ background: {ACCENT}; color: #1a1500; font-weight: 650; border: none; }}
+.stButton > button, .stFormSubmitButton > button, [data-testid^="stBaseLinkButton"] {{ border-radius: 10px; }}
+[data-testid="stForm"] {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 16px; padding: 1.1rem 1.3rem; }}
+[data-testid="stDataFrame"] {{ border: 1px solid {LINE}; border-radius: 14px; overflow: hidden; }}
+[data-testid="stAlert"] {{ border-radius: 12px; }}
+[data-testid="stVerticalBlockBorderWrapper"] {{ border-radius: 14px; }}
+[data-testid="stExpander"] {{ border: 1px solid {LINE}; border-radius: 14px; }}
+hr {{ border-color: {LINE}; }}
+
+/* sidebar */
+[data-testid="stSidebar"] {{ background: {CARD}; border-right: 1px solid {LINE}; }}
+[data-testid="stSidebarNav"] a {{ border-radius: 10px; }}
+[data-testid="stSidebarNav"] a[aria-current="page"] {{ background: {RAISED}; border-left: 3px solid {ACCENT}; }}
+[data-testid="stSidebarHeader"] img {{ max-height: 2.4rem; }}
+a, a:visited {{ color: {ACCENT}; }}
+</style>
+"""
+
+
+def setup(page_title: str, icon: str = APP_ICON, layout: str = "wide") -> None:
+    """Call first on every page: tab title/icon, global CSS, sidebar logo."""
+    fav = ASSETS / "favicon.png"
+    if fav.exists():
+        from PIL import Image
+        icon = Image.open(fav)  # brand icon replaces the per-page emoji in the browser tab
+    st.set_page_config(page_title=page_title, page_icon=icon, layout=layout)
+    st.html(CSS)
+    if layout == "centered":  # narrow card layout (login)
+        st.html("<style>.block-container{max-width:520px !important;padding-top:3rem}"
+                ".bl-header{flex-direction:column;align-items:center;text-align:center;gap:4px}</style>")
+    wordmark, mark = ASSETS / "logo.png", ASSETS / "mark.png"
+    if wordmark.exists() and mark.exists():
+        st.logo(str(wordmark), icon_image=str(mark), size="large")
+
+
+def header(title: str, subtitle: str = "") -> None:
+    sub = f'<span class="sub">{subtitle}</span>' if subtitle else ""
+    st.html(f'<div class="bl-header"><h1>{title}</h1>{sub}</div>')
+
+
+def section(title: str, note: str = "") -> None:
+    n = f"<small>{note}</small>" if note else ""
+    st.html(f'<div class="bl-section">{title}{n}</div>')
+
+
+# ---------------------------------------------------------------- number formatting
+def _group_indian(n: int) -> str:
+    s = str(abs(n))
+    if len(s) > 3:
+        head, tail = s[:-3], s[-3:]
+        parts = []
+        while len(head) > 2:
+            parts.insert(0, head[-2:])
+            head = head[:-2]
+        if head:
+            parts.insert(0, head)
+        s = ",".join(parts + [tail])
+    return s
+
+
+def inr(v, signed: bool = False, decimals: int = 0) -> str:
+    """₹ amount with Indian digit grouping (12,34,567). `signed` adds an explicit + or −."""
+    if v is None or v != v:
+        return "–"
+    sign = "−" if v < 0 else ("+" if signed and v > 0 else "")
+    whole = int(round(abs(v), decimals)) if decimals == 0 else int(abs(v))
+    txt = _group_indian(whole)
+    if decimals:
+        txt += f"{abs(v) - int(abs(v)):.{decimals}f}"[1:]
+    return f"{sign}₹{txt}"
+
+
+def pnl_chip(v, pct: float | None = None) -> str:
+    """Pill with arrow + sign + amount (+ %). Colour is the secondary cue; arrow and sign are primary."""
+    if v is None or v != v:
+        return '<span class="bl-chip flat">–</span>'
+    kind = "gain" if v > 0 else "loss" if v < 0 else "flat"
+    arrow = "▲" if v > 0 else "▼" if v < 0 else "■"
+    extra = f" ({pct:+.1f}%)".replace("-", "−") if pct is not None and pct == pct else ""
+    return f'<span class="bl-chip {kind}">{arrow} {inr(v, signed=True)}{extra}</span>'
+
+
+def hero(label: str, value: str, chip_html: str = "", note: str = "") -> None:
+    """The one number the page leads with. All arguments are app-generated strings, never user text."""
+    n = f'<div class="note">{note}</div>' if note else ""
+    st.html(f'<div class="bl-hero"><div class="label">{label}</div><div class="value">{value}</div>'
+            f"{chip_html}{n}</div>")
+
+
+def style_pnl(df: pd.DataFrame, cols: list[str], money: list[str] | None = None, decimals: dict | None = None):
+    """Pandas Styler: gain/loss text colour + explicit sign on P&L columns (sorting stays numeric)."""
+    def colour(v):
+        if v is None or v != v or v == 0:
+            return f"color: {MUTED}"
+        return f"color: {GAIN if v > 0 else LOSS}; font-weight: 600"
+
+    fmt = {c: (lambda v: "–" if v is None or v != v else f"{v:+,.0f}".replace("-", "−")) for c in cols}
+    for c in money or []:
+        fmt[c] = lambda v: "–" if v is None or v != v else f"{v:,.0f}"
+    for c, d in (decimals or {}).items():
+        fmt[c] = (lambda dd: (lambda v: "–" if v is None or v != v else f"{v:,.{dd}f}"))(d)
+    return df.style.map(colour, subset=cols).format(fmt)
+
+
+# ---------------------------------------------------------------- charts (Altair, validated colours)
+def _axis(title=None, fmt=None, count=None, grid=True):
+    extra = {"format": fmt} if fmt else {}
+    if not grid:
+        extra["grid"] = False
+    if count:
+        extra["tickCount"] = count
+    return alt.Axis(title=title, labelColor=MUTED, titleColor=MUTED, domainColor=LINE, tickColor=LINE,
+                    gridColor=LINE, gridOpacity=0.6, gridWidth=1, labelFontSize=11, labelPadding=6, **extra)
+
+
+def _finish(chart: alt.Chart, height: int) -> alt.Chart:
+    return (chart.properties(height=height, background="transparent")
+            .configure_view(strokeWidth=0)
+            .configure_axis(grid=True, gridDash=[], domain=False))
+
+
+def show(chart) -> None:
+    st.altair_chart(chart, theme=None, width="stretch")
+
+
+def bar_signed(df: pd.DataFrame, label: str, value: str, height: int = 320, horizontal: bool = True,
+               value_title: str = "₹") -> alt.Chart:
+    """Polarity bars: gain green, loss red, zero baseline emphasised. Tooltip carries label + signed value."""
+    d = df[[label, value]].copy()
+    d["_dir"] = d[value].map(lambda v: "Gain" if v > 0 else "Loss" if v < 0 else "Flat")
+    d["_txt"] = d[value].map(lambda v: inr(v, signed=True))
+    order = d[label].tolist()
+    colour = alt.Color("_dir:N", legend=None,
+                       scale=alt.Scale(domain=["Gain", "Loss", "Flat"], range=[GAIN, LOSS, MUTED]))
+    tip = [alt.Tooltip(f"{label}:N", title=""), alt.Tooltip("_txt:N", title=value_title)]
+    if horizontal:
+        enc = dict(y=alt.Y(f"{label}:N", sort=order, axis=_axis(), title=None),
+                   x=alt.X(f"{value}:Q", axis=_axis(fmt=",.0f", count=5), title=None))
+    else:
+        enc = dict(x=alt.X(f"{label}:N", sort=order, axis=alt.Axis(labelAngle=-40, labelColor=MUTED, domainColor=LINE,
+                                                                  tickColor=LINE, grid=False), title=None),
+                   y=alt.Y(f"{value}:Q", axis=_axis(fmt=",.0f"), title=None))
+    bars = alt.Chart(d).mark_bar(cornerRadius=4, size=14 if horizontal else 12).encode(color=colour, tooltip=tip, **enc)
+    zero = alt.Chart(pd.DataFrame({"z": [0]})).mark_rule(color=MUTED, strokeWidth=1).encode(
+        x="z:Q" if horizontal else alt.value(0), y="z:Q" if not horizontal else alt.value(0))
+    return _finish(bars + zero, height)
+
+
+def bar_plain(df: pd.DataFrame, label: str, value: str, height: int = 320, value_title: str = "%",
+              fmt: str = ".1f") -> alt.Chart:
+    """One series, one colour (nominal categories are never value-ramped)."""
+    order = df[label].tolist()
+    c = alt.Chart(df).mark_bar(cornerRadius=4, size=14, color=SERIES).encode(
+        y=alt.Y(f"{label}:N", sort=order, axis=_axis(), title=None),
+        x=alt.X(f"{value}:Q", axis=_axis(fmt=fmt, count=5), title=None),
+        tooltip=[alt.Tooltip(f"{label}:N", title=""), alt.Tooltip(f"{value}:Q", title=value_title, format=fmt)])
+    return _finish(c, height)
+
+
+def equity_chart(ec: pd.DataFrame, height: int = 300) -> alt.Chart:
+    """Equity line (2px, single series) with a zero rule and a hover crosshair + tooltip."""
+    d = ec.reset_index().rename(columns={ec.index.name or "index": "Date"})
+    d["Text"] = d["Equity"].map(lambda v: inr(v, signed=True))
+    nearest = alt.selection_point(nearest=True, on="pointerover", fields=["Date"], empty=False)
+    base = alt.Chart(d).encode(x=alt.X("Date:T", axis=_axis(fmt="%d %b", count=8, grid=False), title=None),
+                               y=alt.Y("Equity:Q", axis=_axis(fmt=",.0f", count=6), title=None,
+                                       scale=alt.Scale(nice=True, padding=12)))
+    line = base.mark_line(color=SERIES, strokeWidth=2, interpolate="monotone")
+    pts = base.mark_circle(color=SERIES, size=70, stroke=CARD, strokeWidth=2).encode(
+        opacity=alt.condition(nearest, alt.value(1), alt.value(0)))
+    rule = alt.Chart(d).mark_rule(color=MUTED, strokeWidth=1).encode(
+        x="Date:T", opacity=alt.condition(nearest, alt.value(0.6), alt.value(0)),
+        tooltip=[alt.Tooltip("Date:T", title="Date", format="%d %b %Y"), alt.Tooltip("Text:N", title="Cumulative P&L")]
+    ).add_params(nearest)
+    zero = alt.Chart(pd.DataFrame({"z": [0]})).mark_rule(color=MUTED, strokeWidth=1).encode(y="z:Q")
+    return _finish(line + pts + rule + zero, height)
+
+
+def drawdown_chart(ec: pd.DataFrame, height: int = 180) -> alt.Chart:
+    d = ec.reset_index().rename(columns={ec.index.name or "index": "Date"})
+    d["Text"] = d["Drawdown"].map(lambda v: inr(v, signed=True))
+    c = alt.Chart(d).mark_area(color=LOSS, opacity=0.35, line={"color": LOSS, "strokeWidth": 2}, interpolate="monotone").encode(
+        x=alt.X("Date:T", axis=_axis(fmt="%d %b", count=8, grid=False), title=None),
+        y=alt.Y("Drawdown:Q", axis=_axis(fmt=",.0f", count=4), title=None),
+        tooltip=[alt.Tooltip("Date:T", format="%d %b %Y"), alt.Tooltip("Text:N", title="Drawdown")])
+    return _finish(c, height)
+
+
+def empty_state(message: str) -> None:
+    st.html(f'<div style="border:1px dashed {LINE};border-radius:14px;padding:26px;text-align:center;color:{MUTED}">'
+            f"{message}</div>")
