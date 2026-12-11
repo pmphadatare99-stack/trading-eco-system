@@ -180,3 +180,44 @@ def apply(note: Note) -> dict:
         for other in rest:
             store.set_contract_charges(other, note.number, {})
     return p
+
+
+def proposals(note: Note) -> tuple[list[dict], list[dict]]:
+    """Journal trades that could be built from a note for symbols the journal does not have yet (a day you missed).
+    A note only has day totals per security (qty and average price per side), not the order of fills, so:
+      * bought and sold the same quantity -> one BUY leg then one SELL leg (an intraday long), product MIS
+      * bought only                       -> one BUY leg that stays open, product CNC (delivery)
+      * anything else (sold older holdings, or sold more than bought) is skipped and reported.
+    Returns (proposals, skipped)."""
+    have = {u["symbol"] for u in plan(note)["unmatched"]}
+    out, skipped = [], []
+    for s in note.securities:
+        if s.symbol not in have:
+            continue
+        if s.buy_qty and s.sell_qty and s.buy_qty == s.sell_qty:
+            legs = [{"leg_date": note.trade_date, "action": "BUY", "quantity": s.buy_qty, "price": round(s.buy_value / s.buy_qty, 4), "charges": 0},
+                    {"leg_date": note.trade_date, "action": "SELL", "quantity": s.sell_qty, "price": round(s.sell_value / s.sell_qty, 4), "charges": 0}]
+            out.append({"symbol": s.symbol, "product": "MIS", "legs": legs, "kind": "intraday round trip"})
+        elif s.buy_qty and not s.sell_qty:
+            legs = [{"leg_date": note.trade_date, "action": "BUY", "quantity": s.buy_qty, "price": round(s.buy_value / s.buy_qty, 4), "charges": 0}]
+            out.append({"symbol": s.symbol, "product": "CNC", "legs": legs, "kind": "bought, still open"})
+        else:
+            skipped.append({"symbol": s.symbol, "why": "sold older holdings or a partial exit - add it by hand"})
+    return out, skipped
+
+
+def create_missing(note: Note) -> dict:
+    """Create journal trades for the proposals, then attach the note's charges to them. Safe to re-run:
+    symbols that already have a trade for that day are no longer proposed."""
+    props, skipped = proposals(note)
+    made = []
+    for p in props:
+        entry = {"trade_date": note.trade_date, "symbol": p["symbol"], "exchange": "NSE", "product": p["product"]}
+        try:
+            store.add_entry(entry, p["legs"], source="contract_note", source_key=f"cn:{note.number}:{p['symbol']}")
+            made.append(p["symbol"])
+        except ValueError as ex:
+            skipped.append({"symbol": p["symbol"], "why": str(ex)})
+    if made:
+        apply(note)
+    return {"created": made, "skipped": skipped}

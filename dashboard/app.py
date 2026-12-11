@@ -27,6 +27,7 @@ def signed_in() -> bool:
 if signed_in():
     pages = [
         st.Page("holdings.py", title="Holdings", icon="📊", default=True),
+        st.Page("positions.py", title="Positions", icon="📌"),
         st.Page("pages/1_Trade_Journal.py", title="Trade journal", icon="📓"),
         st.Page("pages/2_Journal_Analytics.py", title="Analytics", icon="📈"),
     ]

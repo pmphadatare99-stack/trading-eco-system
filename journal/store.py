@@ -232,8 +232,10 @@ _V5 = ("ALTER TABLE journal_entries ADD COLUMN strategy TEXT NOT NULL DEFAULT ''
        "ALTER TABLE journal_legs ADD COLUMN strike REAL",
        "ALTER TABLE journal_legs ADD COLUMN lot_size INTEGER")
 
+_V6 = ("ALTER TABLE journal_legs ADD COLUMN fill_time TEXT",)  # exchange fill time HH:MM:SS, for price charts
+
 # Append new steps; never edit old ones. A step is a tuple of SQL strings or a callable(con).
-MIGRATIONS = [_V1, _migrate_v2, _V3, _V4, _V5]
+MIGRATIONS = [_V1, _migrate_v2, _V3, _V4, _V5, _V6]
 
 
 def _refresh_views(con):
@@ -388,7 +390,37 @@ def validate_leg(leg: dict) -> dict:
         raise ValueError("Instrument name: letters, digits and & _ - only (e.g. NIFTY25DEC24500CE).")
     return {"leg_date": _date(leg.get("leg_date"), "Leg date").isoformat(), "action": leg["action"],
             "quantity": int(q), "price": p, "charges": ch, "source_key": leg.get("source_key"),
-            "instrument": inst, "inst_type": kind, "expiry": expiry, "strike": strike, "lot_size": lot}
+            "instrument": inst, "inst_type": kind, "expiry": expiry, "strike": strike, "lot_size": lot,
+            "fill_time": _fill_time(leg.get("fill_time"))}
+
+
+def _kite_time(t: dict):
+    """Fill time from a Kite trade, or None: a time we cannot read must never block the import."""
+    for k in ("fill_timestamp", "exchange_timestamp", "order_timestamp"):
+        try:
+            v = _fill_time(t.get(k))
+        except ValueError:
+            v = None
+        if v:
+            return v
+    return None
+
+
+_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$")
+
+
+def _fill_time(v):
+    """Optional time of the fill: a time / datetime, or text HH:MM[:SS]. Stored as HH:MM:SS."""
+    if v is None or v == "" or (isinstance(v, float) and v != v) or str(v) == "NaT":
+        return None
+    if hasattr(v, "strftime"):
+        return v.strftime("%H:%M:%S")
+    t = str(v).strip()
+    if " " in t or "T" in t:  # a full timestamp such as Kite's "2026-12-11 09:21:05"
+        t = t.replace("T", " ").split(" ")[-1][:8]
+    if not _TIME_RE.fullmatch(t):
+        raise ValueError("Fill time must look like 09:21 or 09:21:05.")
+    return t if len(t) == 8 else t + ":00"
 
 
 def _auto_instrument(symbol: str, leg: dict) -> str:
@@ -539,7 +571,7 @@ def _set_tags(con, entry_id: int, tags: dict) -> None:
 _E_COLS = ["trade_date", "symbol", "exchange", "product", "side", "stop_loss", "target", "rationale",
            "lessons", "rating", "extra", "strategy", "max_risk", "style_override"]
 _L_COLS = ["leg_date", "action", "quantity", "price", "charges", "source_key",
-           "instrument", "inst_type", "expiry", "strike", "lot_size"]
+           "instrument", "inst_type", "expiry", "strike", "lot_size", "fill_time"]
 
 
 def _insert_legs(con, entry_id, legs):
@@ -807,6 +839,13 @@ def import_from_kite(kite, day: date | None = None) -> dict:
 
     with connect() as con:
         known = {r[0] for r in con.execute("SELECT source_key FROM journal_legs WHERE source_key IS NOT NULL")}
+        # fills journaled before fill times were saved: add the time now (never overwrites an existing time)
+        for fills_ in groups.values():
+            for t in fills_:
+                ft = _kite_time(t)
+                if ft:
+                    con.execute("UPDATE journal_legs SET fill_time=? WHERE source_key=? AND fill_time IS NULL",
+                                (ft, f"kite-fill:{t['trade_id']}"))
     meta: dict = {}
     for exch in {g[0] for g in groups if g[0] in FNO_EXCHANGES}:
         try:
@@ -837,7 +876,8 @@ def import_from_kite(kite, day: date | None = None) -> dict:
             legs = []
             for t in fills:
                 leg = {"leg_date": day, "action": t["transaction_type"], "quantity": t["quantity"],
-                       "price": t["average_price"], "charges": 0, "source_key": f"kite-fill:{t['trade_id']}"}
+                       "price": t["average_price"], "charges": 0, "source_key": f"kite-fill:{t['trade_id']}",
+                       "fill_time": _kite_time(t)}
                 if fno:
                     exp = info.get("expiry")
                     leg.update({"instrument": sym, "inst_type": info["instrument_type"],
