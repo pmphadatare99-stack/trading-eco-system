@@ -367,6 +367,71 @@ def pnl_calendar(d: pd.DataFrame, title: str, height: int = 230):
     return _titled(_finish(ch, height), title)
 
 
+class NoCandles(Exception):
+    """Raised so an empty answer (often Yahoo rate-limiting) is never cached."""
+
+
+@st.cache_data(ttl=3600, show_spinner="Fetching candles…")
+def candles_cached(ysym: str, start, end, interval: str) -> pd.DataFrame:
+    """Yahoo candles, cached for an hour per symbol / range / interval (shared by every page)."""
+    from journal import candles
+    c = candles.fetch(ysym, start, end, interval)
+    if c.empty:
+        raise NoCandles()
+    return c
+
+
+def candle_chart(c: pd.DataFrame, f: pd.DataFrame, intraday: bool, on_price: bool, title: str, height: int = 380):
+    """Candlesticks (green up / red down) with your fills: ▲ buy / ▼ sell markers at fill time and price.
+    `on_price` False (F&O on the underlying's chart): fills are vertical lines at their time, labelled with the premium.
+    Fills without a time are drawn as dashed average-price lines (equity) or listed in the caption."""
+    d = c.copy()
+    d["Dir"] = (d["Close"] >= d["Open"]).map({True: "Up", False: "Down"})
+    fmt = "%H:%M" if intraday else "%d %b"
+    x = alt.X("Time:T", axis=_axis(fmt=fmt, count=8, grid=False), title=None)
+    y_dom = [float(d["Low"].min()), float(d["High"].max())]
+    if on_price and not f.empty:
+        y_dom = [min(y_dom[0], float(f["Price"].min())), max(y_dom[1], float(f["Price"].max()))]
+    y = alt.Y("Low:Q", axis=_axis(fmt=",.0f", count=6), title=None, scale=alt.Scale(domain=y_dom, nice=True, zero=False))
+    col = alt.Color("Dir:N", legend=None, scale=alt.Scale(domain=["Up", "Down"], range=[GAIN, LOSS]))
+    tip = [alt.Tooltip("Time:T", format="%d %b %H:%M" if intraday else "%d %b %Y"), alt.Tooltip("Open:Q", format=",.2f"),
+           alt.Tooltip("High:Q", format=",.2f"), alt.Tooltip("Low:Q", format=",.2f"), alt.Tooltip("Close:Q", format=",.2f")]
+    width = max(2, min(9, int(650 / max(len(d), 1))))
+    wick = alt.Chart(d).mark_rule(strokeWidth=1).encode(x=x, y=y, y2="High:Q", color=col, tooltip=tip)
+    body = alt.Chart(d).mark_bar(size=width).encode(x=x, y=alt.Y("Open:Q"), y2="Close:Q", color=col, tooltip=tip)
+    layers = [wick, body]
+    from journal.candles import markers
+    timed = markers(f, 5 if intraday else 60 * 24)
+    mk = alt.Scale(domain=["BUY", "SELL"], range=[SERIES, ACCENT])
+    if on_price and not timed.empty:
+        pts = alt.Chart(timed).mark_point(filled=True, size=190, stroke=BG, strokeWidth=1.5, opacity=1).encode(
+            x="Time:T", y="Price:Q", color=alt.Color("Action:N", scale=mk, legend=alt.Legend(
+                orient="top", title=None, labelColor=TEXT, symbolStrokeWidth=0)),
+            shape=alt.Shape("Action:N", scale=alt.Scale(domain=["BUY", "SELL"], range=["triangle-up", "triangle-down"]),
+                            legend=None),
+            tooltip=[alt.Tooltip("Label:N", title="Fills"), alt.Tooltip("Time:T", format="%d %b %H:%M:%S")])
+        lab = alt.Chart(timed).mark_text(dy=-15, color=TEXT, fontSize=11).encode(x="Time:T", y="Price:Q", text="Action:N")
+        layers += [pts, lab]
+    elif not timed.empty:  # F&O: premium is not on this price axis, mark the time only
+        rules = alt.Chart(timed).mark_rule(strokeDash=[4, 3], strokeWidth=1.5).encode(
+            x="Time:T", color=alt.Color("Action:N", scale=mk, legend=alt.Legend(orient="top", title=None, labelColor=TEXT)),
+            tooltip=[alt.Tooltip("Label:N", title="Fill"), alt.Tooltip("Time:T", format="%d %b %H:%M:%S")])
+        layers += [rules]
+    untimed = f[f["Time"].isna()] if not f.empty else f
+    if on_price and not untimed.empty:  # no fill times: average price lines
+        avg = untimed.assign(V=untimed["Qty"] * untimed["Price"]).groupby("Action").agg(V=("V", "sum"), Q=("Qty", "sum"))
+        avg = avg.assign(Price=avg["V"] / avg["Q"]).reset_index()
+        avg["Label"] = avg.apply(lambda r: f"avg {r['Action'].lower()} {r['Price']:,.2f}", axis=1)
+        layers += [alt.Chart(avg).mark_rule(strokeDash=[6, 4], strokeWidth=1.5).encode(
+                       y="Price:Q", color=alt.Color("Action:N", scale=mk, legend=alt.Legend(orient="top", title=None,
+                                                                                           labelColor=TEXT)),
+                       tooltip=[alt.Tooltip("Label:N", title="")]),
+                   alt.Chart(avg).mark_text(align="left", dx=4, dy=-7, color=TEXT, fontSize=11).encode(
+                       x=alt.value(4), y="Price:Q", text="Label:N")]
+    # candles (Up/Down) and fills (BUY/SELL) each keep their own colours
+    return _titled(_finish(alt.layer(*layers).resolve_scale(color="independent"), height), title)
+
+
 def empty_state(message: str) -> None:
     st.html(f'<div style="border:1px dashed {LINE};border-radius:14px;padding:26px;text-align:center;color:{MUTED}">'
             f"{message}</div>")

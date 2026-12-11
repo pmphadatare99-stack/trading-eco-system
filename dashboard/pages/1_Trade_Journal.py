@@ -1,6 +1,6 @@
 """Trade journal: log trades (with every fill), tag them, review them. See journal/store.py for the design."""
 import sys
-from datetime import date
+from datetime import date, time
 from pathlib import Path
 
 import pandas as pd
@@ -27,6 +27,8 @@ def idx(options, value, default=0):
 
 LEG_CONFIG = {
     "Date": st.column_config.DateColumn("Date", max_value=date.today(), required=True),
+    "Time": st.column_config.TimeColumn("Time", format="HH:mm", help="Optional: when the fill happened (filled in by "
+                                        "the Kite import). Used to mark the trade on the price chart."),
     "Action": st.column_config.SelectboxColumn("Action", options=store.ACTIONS, required=True),
     "Qty": st.column_config.NumberColumn("Qty", min_value=1, step=1, format="%d"),
     "Price": st.column_config.NumberColumn("Price", min_value=0.0, step=0.05, format="%.2f"),
@@ -42,8 +44,8 @@ FNO_CONFIG = {
     "Qty": st.column_config.NumberColumn("Qty (units)", min_value=1, step=1, format="%d",
                                          help="Total units = lots x lot size, as Kite shows it"),
 }
-EQ_COLS = ["Date", "Action", "Qty", "Price", "Charges"]
-FNO_COLS = ["Date", "Action", "Type", "Expiry", "Strike", "Lot", "Qty", "Price", "Charges"]
+EQ_COLS = ["Date", "Time", "Action", "Qty", "Price", "Charges"]
+FNO_COLS = ["Date", "Time", "Action", "Type", "Expiry", "Strike", "Lot", "Qty", "Price", "Charges"]
 SEG_LABEL = {"EQ": "Equity", "FNO": "F&O"}
 
 
@@ -56,13 +58,14 @@ def legs_frame(entry, fno=False):
         rows = []
         for l in entry["legs"]:
             r = {"Date": date.fromisoformat(l["leg_date"]), "Action": l["action"], "Qty": l["quantity"],
-                 "Price": l["price"], "Charges": l["charges"]}
+                 "Price": l["price"], "Charges": l["charges"],
+                 "Time": time.fromisoformat(l["fill_time"]) if l.get("fill_time") else None}
             if fno:
                 r.update({"Type": l.get("inst_type"), "Strike": l.get("strike"), "Lot": l.get("lot_size"),
                           "Expiry": date.fromisoformat(l["expiry"]) if l.get("expiry") else None})
             rows.append(r)
         return pd.DataFrame(rows)[FNO_COLS if fno else EQ_COLS]
-    base = {"Date": [date.today()] * 2, "Action": ["BUY", "SELL"], "Qty": [None, None], "Price": [None, None],
+    base = {"Date": [date.today()] * 2, "Time": [None, None], "Action": ["BUY", "SELL"], "Qty": [None, None], "Price": [None, None],
             "Charges": [0.0, 0.0]}
     if fno:
         base.update({"Type": ["CE", "CE"], "Expiry": [None, None], "Strike": [None, None], "Lot": [None, None]})
@@ -80,7 +83,8 @@ def frame_to_legs(df, default_date, fno=False):
             continue  # blank row
         d = r["Date"] if pd.notna(r["Date"]) else default_date
         leg = {"leg_date": d, "action": r["Action"], "quantity": r["Qty"], "price": r["Price"],
-               "charges": 0 if pd.isna(r["Charges"]) else r["Charges"]}
+               "charges": 0 if pd.isna(r["Charges"]) else r["Charges"],
+               "fill_time": _clean(r["Time"]) if "Time" in df.columns else None}
         if fno:
             leg.update({"inst_type": _clean(r["Type"]), "expiry": _clean(r["Expiry"]),
                         "strike": _clean(r["Strike"]), "lot_size": _clean(r["Lot"])})
@@ -159,6 +163,55 @@ def entry_form(key: str, entry=None):
                 extra=(entry or {}).get("extra", "{}"), strategy=strategy or "", max_risk=max_risk or None,
                 style_override="" if style_sel == "Auto" else style_sel)
     return submitted, data, frame_to_legs(legs_df, trade_date, fno), tags, files
+
+
+def price_chart(entry):
+    """Candles around the trade (Yahoo Finance) with the fills marked. Cached for an hour per symbol and day."""
+    from journal import candles
+    ui.section("Price chart", "around this trade")
+    fno = is_fno(entry)
+    try:
+        ysym = candles.yahoo_symbol(entry["symbol"], entry["exchange"])
+    except ValueError:
+        st.info("No chart for this symbol.")
+        return
+    pl = candles.plan(entry)
+    try:
+        c = ui.candles_cached(ysym, pl["start"], pl["end"], pl["interval"])
+    except ui.NoCandles:
+        st.info(f"Yahoo Finance returned no {pl['interval']} candles for {ysym} on these dates. It may be busy "
+                "(try again in a minute)" + (", or the trade is older than ~60 days." if pl["intraday"] else "."))
+        return
+    except Exception as ex:
+        st.warning(f"Could not fetch candles from Yahoo Finance ({type(ex).__name__}). Try again later.")
+        return
+    f = candles.fills(entry)
+    c = candles.crop(c, f, pl["intraday"])
+    view = "5-minute" if pl["intraday"] else "daily"
+    what = f"{entry['symbol']} (underlying)" if fno else entry["symbol"]
+    ui.show(ui.candle_chart(c, f, pl["intraday"], on_price=not fno, title=f"{what} · {view} candles · Yahoo Finance"))
+    notes = []
+    if f["Time"].isna().all():
+        notes.append("No fill times on this trade (contract-note or hand entry), so average prices are shown as "
+                     "dashed lines. Add times in the Fills table to place exact markers." if not fno else
+                     "No fill times on this trade, so fills cannot be placed on the chart. Add times in the Fills table.")
+    if fno:
+        notes.append("Yahoo has no option/futures contracts: this is the underlying. Dashed lines mark your fill times; "
+                     "hover them for the contract and premium.")
+    st_ = candles.execution_stats(c, f)
+    if st_:
+        parts = []
+        if "buy_pos" in st_:
+            parts.append(f"bought at {st_['buy_pos']:.0f}% of the range")
+        if "sell_pos" in st_:
+            parts.append(f"sold at {st_['sell_pos']:.0f}%")
+        if "captured_pct" in st_:
+            parts.append(f"captured {st_['captured_pct']:+.0f}% of the high-low move")
+        rng = "window shown" if pl["intraday"] and f["Time"].notna().any() else ("day" if pl["intraday"] else "period shown")
+        st.caption(f"Execution in the {rng} (low {st_['low']:,.2f} = 0%, high {st_['high']:,.2f} = 100%): "
+                   + ", ".join(parts) + ".")
+    for n in notes:
+        st.caption(n)
 
 
 def save_files(entry_id, files):
@@ -303,6 +356,7 @@ with tab_all:
                     st.rerun()
                 except ValueError as ex:
                     st.error(str(ex))
+            price_chart(entry)
             shots = store.list_attachments(chosen)
             if shots:
                 st.markdown(f"**Screenshots ({len(shots)})**")
@@ -329,7 +383,8 @@ with tab_cn:
              "GST, exchange/SEBI fees and stamp duty to the matching journal trades, so net P&L and analytics are real.")
     st.warning("Equity contract notes only for now. F&O contract notes list charges differently and are not matched "
                "yet - for F&O trades, enter the charges on each fill (Charges column).")
-    st.caption("Import your Kite trades first (Today tab) so there is a trade to attach charges to. ETFs are skipped. "
+    st.caption("Import your Kite trades first (Today tab) so there is a trade to attach charges to - or, for a day you "
+               "missed (Kite only serves today's fills), upload that day's note and use **Create missing trades**. ETFs are skipped. "
                "Charges typed by hand on those trades are replaced by the contract note figures. "
                "Re-uploading the same note is safe.")
     pdfs = st.file_uploader("Contract note PDF(s)", type=["pdf"], accept_multiple_files=True, key="cn_files")
@@ -359,6 +414,27 @@ with tab_cn:
                         " (not imported, or sales of older holdings).")
             if pl["etf"]:
                 st.caption("ETFs excluded: " + ", ".join(pl["etf"]))
+            props, skipped_ = cn.proposals(note)
+            if props or skipped_:
+                st.markdown("**Missed this day?** These trades are in the note but not in your journal:")
+                st.dataframe(pd.DataFrame([{
+                    "Symbol": p["symbol"], "What": p["kind"], "Product": p["product"],
+                    "Buy qty": sum(l["quantity"] for l in p["legs"] if l["action"] == "BUY"),
+                    "Avg buy": next(l["price"] for l in p["legs"] if l["action"] == "BUY"),
+                    "Sell qty": sum(l["quantity"] for l in p["legs"] if l["action"] == "SELL"),
+                    "Avg sell": next((l["price"] for l in p["legs"] if l["action"] == "SELL"), None)} for p in props]),
+                    hide_index=True, width="stretch") if props else None
+                for sk in skipped_:
+                    st.caption(f"Skipped {sk['symbol']}: {sk['why']}.")
+                if props:
+                    st.caption("A contract note has only the day's totals per share, not the order of fills, so a "
+                               "buy-and-sell on the same day is logged as buy first, then sell. Prices are the day's "
+                               "average. Charges from this note are attached automatically.")
+                    if st.button(f"Create {len(props)} missing trade(s) from this note", key=f"cn_make_{note.number}"):
+                        res = cn.create_missing(note)
+                        st.success(f"Created {len(res['created'])} trade(s) with charges: " + ", ".join(res["created"]) +
+                                   ". Add stop-loss, tags and lessons in **All trades / edit**.")
+                        st.rerun()
     if notes and any(cn.plan(n)["matched"] for _, n in notes):
         if st.button("Apply charges to journal", type="primary"):
             for _, n in notes:
